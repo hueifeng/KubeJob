@@ -178,6 +178,39 @@ public sealed class PostgreSqlRuntimeIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Event_inbox_commits_business_writes_and_deduplicates_concurrent_delivery()
+    {
+        if (!Enabled) return;
+        var inbox = new PostgreSqlEventInboxStore(_dataSource!);
+        await using (var connection = await _dataSource!.OpenConnectionAsync())
+        {
+            await using var create = connection.CreateCommand();
+            create.CommandText = "CREATE TABLE TestInboxBusiness (Id integer NOT NULL)";
+            await create.ExecuteNonQueryAsync();
+        }
+
+        async ValueTask<string> WriteAsync(CancellationToken token)
+        {
+            var transaction = PostgreSqlEventInboxStore.CurrentTransaction!;
+            await using var insert = new NpgsqlCommand("INSERT INTO TestInboxBusiness VALUES (1)", transaction.Connection, transaction);
+            await insert.ExecuteNonQueryAsync(token);
+            return "ok";
+        }
+
+        (await inbox.ExecuteOnceAsync("transactional-event", "data", WriteAsync, _ => false)).Should().Be("ok");
+        (await inbox.IsProcessedAsync("transactional-event", "data")).Should().BeFalse();
+
+        var results = await Task.WhenAll(Enumerable.Range(0, 4).Select(_ =>
+            inbox.ExecuteOnceAsync("transactional-event", "data", WriteAsync, _ => true).AsTask()));
+        results.Count(x => x is not null).Should().Be(1);
+        (await inbox.IsProcessedAsync("transactional-event", "data")).Should().BeTrue();
+        await using var verification = await _dataSource!.OpenConnectionAsync();
+        await using var count = verification.CreateCommand();
+        count.CommandText = "SELECT COUNT(*) FROM TestInboxBusiness";
+        Convert.ToInt32(await count.ExecuteScalarAsync()).Should().Be(1);
+    }
+
+    [Fact]
     public async Task Event_inbox_is_durable_per_capability()
     {
         if (!Enabled) return;
@@ -1129,6 +1162,33 @@ public sealed class PostgreSqlRuntimeIntegrationTests : IAsyncLifetime
         schedule.LastFireAt.Should().NotBeNull();
         schedule.LastFireAt!.Value.Should().BeCloseTo(due, TimeSpan.FromMicroseconds(1));
         outbox.Should().Contain(message => message.PayloadJson.Contains(run!.Id));
+    }
+
+    [Fact]
+    public async Task Outbox_publication_renews_claim_without_holding_database_transaction()
+    {
+        if (!Enabled) return;
+        var store = _store!;
+        var run = (await store.SubmitAsync(NewSubmission(deliveryTarget: ManagedTarget()), CancellationToken.None)).Run;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var dispatch = store.DispatchOnceAsync(TimeSpan.FromMilliseconds(600), TimeSpan.FromSeconds(1), 1,
+            async (_, token) =>
+            {
+                started.TrySetResult();
+                // Business requests can progress while the broker confirms.
+                (await store.GetRunAsync(run.Id, token)).Should().NotBeNull();
+                await release.Task.WaitAsync(token);
+            }, CancellationToken.None).AsTask();
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.Delay(1200);
+            (await store.ClaimPendingAsync(DateTimeOffset.UtcNow, TimeSpan.FromSeconds(5), 10,
+                CancellationToken.None)).Should().BeEmpty("the active publisher renewed its claim");
+        }
+        finally { release.TrySetResult(); }
+        (await dispatch.WaitAsync(TimeSpan.FromSeconds(5))).DispatchedIds.Should().ContainSingle();
     }
 
     [Fact]

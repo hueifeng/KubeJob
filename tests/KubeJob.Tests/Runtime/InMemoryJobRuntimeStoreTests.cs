@@ -442,8 +442,15 @@ public sealed class InMemoryJobRuntimeStoreTests
             DateTimeOffset.UtcNow,
             CancellationToken.None);
 
-        claimed[0].State.Should().Be(OutboxDeliveryState.Published);
-        claimed[1].State.Should().Be(OutboxDeliveryState.Publishing);
+        // Claims are immutable snapshots, not references to the state store.
+        var reclaimed = await store.ClaimPendingAsync(DateTimeOffset.UtcNow.AddMinutes(1),
+            TimeSpan.FromSeconds(30), 10, CancellationToken.None);
+        reclaimed.Should().ContainSingle().Which.Id.Should().Be(claimed[1].Id);
+        reclaimed.Single().ClaimToken.Should().NotBe(claimed[1].ClaimToken);
+        await store.MarkPublishedAsync([new OutboxPublication(claimed[1].Id, claimed[1].ClaimToken!)],
+            DateTimeOffset.UtcNow, CancellationToken.None);
+        (await store.ClaimPendingAsync(DateTimeOffset.UtcNow.AddMinutes(2), TimeSpan.FromSeconds(30), 10,
+            CancellationToken.None)).Should().ContainSingle().Which.Id.Should().Be(claimed[1].Id);
     }
 
     [Fact]

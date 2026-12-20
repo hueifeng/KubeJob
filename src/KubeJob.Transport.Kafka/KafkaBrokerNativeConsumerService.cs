@@ -48,9 +48,8 @@ public sealed class KafkaBrokerNativeConsumerService : BackgroundService
         var topics = _worker.Queues.SelectMany(queue => new[]
         {
             _options.GetJobTopic(queue),
-            _options.GetJobRetryTopic(queue),
             _options.GetJobDeadLetterTopic(queue)
-        }).ToArray();
+        }.Concat(_options.GetJobRetryTopics(queue))).ToArray();
 
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -75,9 +74,8 @@ public sealed class KafkaBrokerNativeConsumerService : BackgroundService
     {
         var sources = _worker.Queues.SelectMany(queue => new[]
         {
-            _options.GetJobTopic(queue),
-            _options.GetJobRetryTopic(queue)
-        }).ToArray();
+            _options.GetJobTopic(queue)
+        }.Concat(_options.GetJobRetryTopics(queue))).ToArray();
         await KafkaConsumerLoop.RunAsync(
             _options,
             _options.GetJobConsumerGroup(),
@@ -91,10 +89,9 @@ public sealed class KafkaBrokerNativeConsumerService : BackgroundService
 
     private async Task ProcessAsync(ConsumeResult<string, byte[]> record, CancellationToken stoppingToken)
     {
-        await WaitForRetryDueAsync(record.Message.Headers, stoppingToken);
         var queue = _worker.Queues.SingleOrDefault(candidate =>
             string.Equals(record.Topic, _options.GetJobTopic(candidate), StringComparison.Ordinal)
-            || string.Equals(record.Topic, _options.GetJobRetryTopic(candidate), StringComparison.Ordinal));
+            || _options.GetJobRetryTopics(candidate).Contains(record.Topic, StringComparer.Ordinal));
         if (queue is null)
         {
             await PublishAsync(record, _options.GetJobDeadLetterTopic(_worker.Queues[0]), stoppingToken);
@@ -129,12 +126,13 @@ public sealed class KafkaBrokerNativeConsumerService : BackgroundService
 
         if (result.Disposition == BrokerNativeMessageDisposition.Retry && result.RetryMessage is not null)
         {
+            var delay = _options.GetRetryDelay(result.RetryMessage.RetryPolicy, message.Attempt);
             await PublishAsync(
                 record,
-                _options.GetJobRetryTopic(queue),
+                _options.GetJobRetryTopic(queue, delay),
                 stoppingToken,
                 JsonSerializer.SerializeToUtf8Bytes(result.RetryMessage, SerializerOptions),
-                DateTimeOffset.UtcNow + _options.GetRetryDelay(result.RetryMessage.RetryPolicy, message.Attempt));
+                DateTimeOffset.UtcNow + delay);
             return;
         }
 
@@ -158,15 +156,6 @@ public sealed class KafkaBrokerNativeConsumerService : BackgroundService
             Value = body ?? record.Message.Value,
             Headers = headers
         }, cancellationToken);
-    }
-
-    private static async Task WaitForRetryDueAsync(Headers? headers, CancellationToken cancellationToken)
-    {
-        var notBefore = KafkaMessageHeaders.GetNotBefore(headers);
-        if (notBefore is { } due && due > DateTimeOffset.UtcNow)
-        {
-            await Task.Delay(due - DateTimeOffset.UtcNow, cancellationToken);
-        }
     }
 
 }

@@ -43,6 +43,7 @@ public sealed class EventHandlerInvoker<THandler, TEvent> : IJobHandlerInvoker
         var eventContext = new EventExecutionContext
         {
             EventId = context.RunId,
+            IdempotencyKey = context.IdempotencyKey,
             Topic = _subscription.Topic,
             RoutingKey = _subscription.RoutingKey,
             Subscription = _subscription.Subscription,

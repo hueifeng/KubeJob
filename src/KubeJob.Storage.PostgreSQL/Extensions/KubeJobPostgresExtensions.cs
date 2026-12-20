@@ -1,3 +1,4 @@
+using KubeJob.Core.Runtime;
 using KubeJob.ControlPlane.Data;
 using KubeJob.ControlPlane.Runtime;
 using KubeJob.Core.Events;
@@ -69,8 +70,10 @@ public static class KubeJobPostgresExtensions
         services.AddSingleton<IOutboxStore>(sp => sp.GetRequiredService<PostgreSqlJobRuntimeStore>());
         services.AddSingleton<IJobRuntimeDashboardStore>(sp => sp.GetRequiredService<PostgreSqlJobRuntimeStore>());
         services.AddSingleton<IJobRuntimeMaintenanceStore>(sp => sp.GetRequiredService<PostgreSqlJobRuntimeStore>());
-        services.Replace(ServiceDescriptor.Singleton<IEventInboxStore>(sp => new PostgreSqlEventInboxStore(
-            sp.GetRequiredKeyedService<NpgsqlDataSource>(PostgreSqlDataSourceKind.Business))));
+        services.AddSingleton(sp => new PostgreSqlEventInboxStore(
+            sp.GetRequiredKeyedService<NpgsqlDataSource>(PostgreSqlDataSourceKind.Business)));
+        services.Replace(ServiceDescriptor.Singleton<IEventInboxStore>(sp => sp.GetRequiredService<PostgreSqlEventInboxStore>()));
+        services.TryAddSingleton<IBrokerNativeJobInboxStore>(sp => sp.GetRequiredService<PostgreSqlEventInboxStore>());
         return services;
     }
 }

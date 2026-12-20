@@ -65,7 +65,10 @@ public sealed class BrokerNativeEventProcessor
                     _hostName,
                     _worker.BuildId),
                 attemptCancellationToken,
-                workerStoppingToken));
+                workerStoppingToken)
+            {
+                IdempotencyKey = message.IdempotencyKey
+            });
 
         workerStoppingToken.ThrowIfCancellationRequested();
 

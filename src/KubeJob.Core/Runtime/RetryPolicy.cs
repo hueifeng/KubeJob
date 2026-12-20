@@ -25,6 +25,9 @@ public sealed record RetryPolicy(
     double Multiplier = 2.0,
     double JitterRatio = 0.0)
 {
+    /// <summary>Operational maximum for a scheduled retry; prevents timestamp overflow.</summary>
+    public static readonly TimeSpan MaximumSupportedDelay = TimeSpan.FromDays(365);
+
     /// <summary>Returns whether another attempt may be scheduled.</summary>
     public bool CanRetry(int attemptNumber, int maxAttempts)
     {
@@ -60,9 +63,10 @@ public sealed record RetryPolicy(
             delay = TimeSpanFromSeconds(delay.TotalSeconds * jitterFactor);
         }
 
-        if (delay > MaxDelay)
+        var limit = MaxDelay < MaximumSupportedDelay ? MaxDelay : MaximumSupportedDelay;
+        if (delay > limit)
         {
-            delay = MaxDelay;
+            delay = limit;
         }
 
         return delay;
@@ -94,6 +98,11 @@ public sealed record RetryPolicy(
         if (BaseDelay <= TimeSpan.Zero)
         {
             throw new InvalidOperationException("RetryPolicy.BaseDelay must be positive.");
+        }
+
+        if (MaxDelay > MaximumSupportedDelay)
+        {
+            throw new InvalidOperationException("RetryPolicy.MaxDelay must not exceed 365 days.");
         }
 
         if (MaxDelay < BaseDelay)

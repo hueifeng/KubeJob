@@ -31,6 +31,18 @@ public sealed class KafkaBrokerNativeOptionsTests
     }
 
     [Fact]
+    public void Retry_tiers_have_independent_topics_and_legacy_is_still_consumed()
+    {
+        var options = new KafkaBrokerNativeOptions();
+        options.GetJobRetryTopics("orders").Should().HaveCount(5);
+        options.GetJobRetryTopic("orders", TimeSpan.FromSeconds(5)).Should().Be("kubejob.jobs.orders.retry.5s");
+        options.GetJobRetryTopic("orders", TimeSpan.FromMinutes(30)).Should().Be("kubejob.jobs.orders.retry.1800s");
+        options.GetEventRetryTopics("data").Should().Contain("order.events.data.retry");
+        options.UseTieredRetryTopics = false;
+        options.GetJobRetryTopics("orders").Should().ContainSingle().Which.Should().Be("kubejob.jobs.orders.retry");
+    }
+
+    [Fact]
     public void Job_queue_has_dedicated_main_retry_and_dead_letter_topics()
     {
         var options = new KafkaBrokerNativeOptions();

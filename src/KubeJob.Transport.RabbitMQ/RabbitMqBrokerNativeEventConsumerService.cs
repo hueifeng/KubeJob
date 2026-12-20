@@ -222,30 +222,20 @@ public sealed class RabbitMqBrokerNativeEventConsumerService : BackgroundService
                 return;
             }
 
-            if (await _inbox.IsProcessedAsync(message.EventId, group.Subscription, stoppingToken))
+            var result = await _inbox.ExecuteOnceAsync(message.EventId, group.Subscription,
+                token => _processor.ProcessAsync(message, definition, CancellationToken.None, token),
+                execution => execution.Execution.Outcome == JobAttemptOutcome.Succeeded,
+                stoppingToken);
+            stoppingToken.ThrowIfCancellationRequested();
+            if (result is null)
             {
                 Ack(consumeChannel, consumeChannelGate, delivery.DeliveryTag);
-                return;
-            }
-
-            BrokerNativeEventProcessingResult result;
-            try
-            {
-                result = await _processor.ProcessAsync(
-                    message,
-                    definition,
-                    CancellationToken.None,
-                    stoppingToken);
-            }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-            {
                 return;
             }
 
             switch (result.Disposition)
             {
                 case BrokerNativeMessageDisposition.Ack:
-                    await _inbox.MarkProcessedAsync(message.EventId, group.Subscription, stoppingToken);
                     Ack(consumeChannel, consumeChannelGate, delivery.DeliveryTag);
                     break;
 

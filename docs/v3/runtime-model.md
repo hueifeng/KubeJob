@@ -55,7 +55,7 @@ RPCs fail. Keep server and worker clocks synchronized. Lease recovery and timeou
 reclaim `Running` attempts, so a control-plane restart cannot turn an already
 accepted completion into a retry. The recovery dispatcher replays persisted
 intents after restart, deferring an individual failed recovery so other
-intents can progress. Upgrade to PostgreSQL schema v16 with all older control
+intents can progress. Upgrade to PostgreSQL schema v17 with all older control
 planes stopped: the migration reserves matching legacy intents and fences
 superseded active worker sessions. A conflicting duplicate completion for the same attempt
 is rejected rather than overwriting the original outcome.
@@ -71,6 +71,9 @@ to acquire a database lock first.
 Retry behavior is selected from the per-run `RetryPolicy` when present, then
 falls back to the server policy. The policy controls fixed, linear,
 exponential, and jittered backoff; `MaxAttempts` remains the retry budget.
+Retry delays are bounded to 365 days. On schema v17, a finalized completion receipt
+replays the exact original response for an identical completion request, until its
+attempt is deleted by retention. Conflicting requests remain rejected.
 
 Handlers receive the current attempt context:
 
@@ -138,3 +141,12 @@ as the queue itself.
 For the configuration examples, see [Transport and capabilities](transport.md)
 and [Event subscriptions](events.md). For a working local setup, start with
 [Local development](local-development.md).
+
+
+### BrokerNative schedule publication
+
+A fenced schedule claim atomically commits its next cursor and a durable scheduled-job
+outbox row (without a managed Run). The publisher retries the same occurrence ID.
+The cursor's LastFireAt means committed for delivery, not confirmed by a broker or
+executed. Stop all older control planes before migrating to v17: older publishers
+cannot process this new outbox event type. Publication remains at-least-once.

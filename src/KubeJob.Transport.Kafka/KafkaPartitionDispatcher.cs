@@ -116,6 +116,15 @@ internal sealed class KafkaPartitionDispatcher
         Func<ConsumeResult<string, byte[]>, CancellationToken, Task> handler,
         CancellationToken stoppingToken)
     {
+        // Delayed records pause their partition, not a handler execution slot.
+        // Independent main and retry-tier partitions can continue processing.
+        var due = KafkaMessageHeaders.GetNotBefore(record.Message?.Headers);
+        if (due is { } notBefore)
+        {
+            var remaining = notBefore - DateTimeOffset.UtcNow;
+            if (remaining > TimeSpan.Zero)
+                await Task.Delay(remaining > TimeSpan.FromMinutes(30) ? TimeSpan.FromMinutes(30) : remaining, stoppingToken);
+        }
         await _slots.WaitAsync(stoppingToken);
         try
         {

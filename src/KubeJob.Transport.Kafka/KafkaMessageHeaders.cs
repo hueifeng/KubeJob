@@ -37,7 +37,8 @@ internal static class KafkaMessageHeaders
         {
             foreach (var header in source)
             {
-                headers.Add(header.Key, header.GetValueBytes());
+                if (!string.Equals(header.Key, NotBeforeUnixMilliseconds, StringComparison.Ordinal))
+                    headers.Add(header.Key, header.GetValueBytes());
             }
         }
 
@@ -49,6 +50,8 @@ internal static class KafkaMessageHeaders
     {
         var value = GetString(headers, NotBeforeUnixMilliseconds);
         return long.TryParse(value, CultureInfo.InvariantCulture, out var milliseconds)
+            && milliseconds >= DateTimeOffset.MinValue.ToUnixTimeMilliseconds()
+            && milliseconds <= DateTimeOffset.MaxValue.ToUnixTimeMilliseconds()
             ? DateTimeOffset.FromUnixTimeMilliseconds(milliseconds)
             : null;
     }

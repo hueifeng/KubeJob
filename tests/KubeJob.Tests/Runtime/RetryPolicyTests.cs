@@ -32,6 +32,15 @@ public sealed class RetryPolicyTests
     }
 
     [Fact]
+    public void Very_large_exponent_saturates_without_overflow()
+    {
+        var policy = new RetryPolicy(BackoffStrategy.Exponential, TimeSpan.FromSeconds(1), TimeSpan.FromMinutes(1));
+        policy.ComputeDelay(int.MaxValue).Should().Be(TimeSpan.FromMinutes(1));
+        (policy with { MaxDelay = TimeSpan.MaxValue }).Invoking(x => x.Validate())
+            .Should().Throw<InvalidOperationException>();
+    }
+
+    [Fact]
     public void Exponential_strategy_clamps_at_max_delay()
     {
         var policy = new RetryPolicy(

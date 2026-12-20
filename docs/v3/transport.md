@@ -84,7 +84,11 @@ With the default options, logical queue `order.created` maps to these topics:
 
 ```text
 kubejob.jobs.order.created          main delivery topic
-kubejob.jobs.order.created.retry    retry topic
+kubejob.jobs.order.created.retry    legacy retry topic
+kubejob.jobs.order.created.retry.5s   5-second retry tier
+kubejob.jobs.order.created.retry.30s  30-second retry tier
+kubejob.jobs.order.created.retry.300s 5-minute retry tier
+kubejob.jobs.order.created.retry.1800s 30-minute retry tier
 kubejob.jobs.order.created.dlq      terminal failure topic
 ```
 
@@ -107,10 +111,10 @@ side effects. Configure
 `AddKubeJobServer(options => options.UsePostgreSql(connectionString))` for any
 Event consumer; an unconfigured durable Inbox fails the consumer at startup.
 
-Kafka topic creation is disabled by default. Provision the main, `.retry`, and
+Kafka topic creation is disabled by default. Provision the main, legacy `.retry`, four tiered retry topics, and
 `.dlq` topics in production, with partitions and replication appropriate to
 the deployment. `CreateTopicsOnStartup` is intended only for local development
-and integration tests. Logical job queue names ending in `.retry` or `.dlq`
+and integration tests. Logical job queue names ending in `.retry`, a retry-tier suffix, or `.dlq`
 are reserved, and job topics must not overlap the event topic family. The local Podman stack exposes Kafka on `localhost:9092`.
 
 Kafka does not provide RabbitMQ-style per-message TTL. BrokerNative retries are
@@ -134,3 +138,18 @@ An adapter should keep connection, serialization, topology, acknowledgement,
 retry, and dead-letter details inside its transport project. It should expose a
 stable transport id and an honest capability set. The core runtime should be
 usable in tests without loading a broker client package.
+
+
+### Upgrade and duplicate delivery
+
+Tiered Kafka retry topics are enabled by default. Provision the four tier topics
+before deploying upgraded consumers; set `UseTieredRetryTopics = false` temporarily
+if migrating from legacy-only deployments. Drain tiers before disabling them.
+Retry partitions wait for their due time without consuming handler concurrency;
+records within a retry partition still follow Kafka's partition ordering.
+
+The outbox renews its claim during publication without owning a database transaction.
+An ambiguous broker confirmation or an uncooperative publisher can still cause
+redelivery. Stable occurrence/message IDs and the optional PostgreSQL job Inbox
+allow suppression of completed deliveries. Code that performs side effects outside
+the Inbox transaction must itself be idempotent.

@@ -265,7 +265,9 @@ public sealed partial class PostgreSqlJobRuntimeStore
 
             try
             {
-                await dispatch(claimed, cancellationToken);
+                await OutboxPublicationLease.DispatchAsync(claimDuration,
+                    token => TryRefreshOutboxClaimAsync(claimed, claimDuration, token),
+                    token => dispatch(claimed, token), cancellationToken);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {

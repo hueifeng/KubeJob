@@ -199,7 +199,7 @@ public sealed partial class InMemoryJobRuntimeStore
         // confirm wait). Per-message outcomes are inspected after Task.WhenAll;
         // the in-memory mark phase takes the lock one row at a time.
         var dispatchTasks = claimedBatch
-            .Select(claimed => DispatchToTaskAsync(claimed, dispatch, cancellationToken))
+            .Select(claimed => DispatchToTaskAsync(claimed, claimDuration, dispatch, cancellationToken))
             .ToArray();
 
         try
@@ -281,12 +281,33 @@ public sealed partial class InMemoryJobRuntimeStore
     /// caller inspects each task's outcome to classify it as published, failed, or
     /// abandoned.
     /// </summary>
-    private static async Task DispatchToTaskAsync(
+    private async Task DispatchToTaskAsync(
         OutboxMessageRecord claimed,
+        TimeSpan claimDuration,
         Func<OutboxMessageRecord, CancellationToken, ValueTask> dispatch,
         CancellationToken cancellationToken)
     {
-        await dispatch(claimed, cancellationToken).ConfigureAwait(false);
+        if (!await TryRenewOutboxClaimAsync(claimed, claimDuration, cancellationToken))
+            throw new InvalidOperationException("Outbox claim expired before publication.");
+        await OutboxPublicationLease.DispatchAsync(claimDuration,
+            token => TryRenewOutboxClaimAsync(claimed, claimDuration, token),
+            token => dispatch(claimed, token), cancellationToken);
+    }
+
+    private ValueTask<bool> TryRenewOutboxClaimAsync(OutboxMessageRecord claimed,
+        TimeSpan duration, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            var now = DateTimeOffset.UtcNow;
+            if (!_outbox.TryGetValue(claimed.Id, out var row)
+                || row.State != OutboxDeliveryState.Publishing
+                || row.ClaimToken != claimed.ClaimToken || row.AvailableAt <= now)
+                return ValueTask.FromResult(false);
+            row.AvailableAt = now.Add(duration);
+            return ValueTask.FromResult(true);
+        }
     }
 
     private static OutboxMessageRecord SnapshotOutbox(OutboxMessageRecord row) => new()
