@@ -138,14 +138,18 @@ public sealed class PostgreSqlRuntimeIntegrationTests : IAsyncLifetime
         var request = Completion(worker, claim, JobAttemptOutcome.Succeeded);
         (await store.PersistAsync(request, CancellationToken.None)).Should().BeTrue();
 
-        // Reproduce the v15 persisted-but-not-reserved completion window.
+        // Model an older writer that persisted before the lease expired but did not reserve the attempt.
         await using (var connection = await _dataSource!.OpenConnectionAsync())
         {
             await using var command = connection.CreateCommand();
             command.CommandText = @"
-                UPDATE Kj2_JobAttempts
-                SET Phase = 0, LeaseExpiresAt = clock_timestamp() - INTERVAL '1 second'
-                WHERE Id = @id;
+                UPDATE Kj2_CompletionIntents
+                SET CreatedAt = clock_timestamp() - INTERVAL '2 minutes'
+                WHERE AttemptId = @id;
+                UPDATE Kj2_JobAttempts attempt
+                SET Phase = 0, LeaseExpiresAt = intent.CreatedAt + INTERVAL '1 minute'
+                FROM Kj2_CompletionIntents intent
+                WHERE attempt.Id = @id AND intent.AttemptId = attempt.Id;
                 DROP INDEX IF EXISTS IX_Kj2_CompletionIntents_Retry;
                 ALTER TABLE Kj2_CompletionIntents DROP COLUMN NextRetryAt, DROP COLUMN RecoveryFailures;
                 DROP TABLE IF EXISTS Kj2_CompletionReceipts;
