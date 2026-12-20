@@ -121,6 +121,7 @@ public sealed class KafkaBrokerNativeConsumerService : BackgroundService
         }
 
         var result = await _processor.ProcessAsync(message, CancellationToken.None, stoppingToken);
+        stoppingToken.ThrowIfCancellationRequested();
         if (result.Disposition == BrokerNativeMessageDisposition.Ack)
         {
             return;

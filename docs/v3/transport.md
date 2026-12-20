@@ -53,7 +53,10 @@ handling fails fast if the selected adapter does not advertise it.
 
 For PostgresManaged workers, RabbitMQ can be registered as an optional wake-up
 notification. Losing RabbitMQ only makes the worker poll PostgreSQL; it does
-not change the queue authority.
+not change the queue authority. Managed outbox dispatch commits a short
+claim before publishing; the broker acknowledgement updates the database only
+with the matching claim token. A crash between publish and that update can
+still produce a duplicate wake-up, which must be harmless.
 
 ## Kafka
 
@@ -94,15 +97,21 @@ jobs.
 The producer uses `acks=all` and idempotent producer settings. Consumers turn
 off auto-commit and commit an offset only after the handler succeeds, a retry
 record has been durably published, or a dead-letter record has been durably
-published. Kafka event consumers additionally use the PostgreSQL Event Inbox
-by `(EventId, capability)` before acknowledging a successful handler. Configure
+published. If a partition is revoked or lost, its in-flight work is canceled
+and cannot commit an offset through the old consumer loop. Cancellation is
+cooperative; external side effects still require business idempotency.
+Kafka event consumers additionally use the PostgreSQL Event Inbox
+by `(EventId, capability)` before acknowledging a successful handler. Inbox checks and external business
+writes are separate operations; the inbox cannot guarantee atomic business
+side effects. Configure
 `AddKubeJobServer(options => options.UsePostgreSql(connectionString))` for any
 Event consumer; an unconfigured durable Inbox fails the consumer at startup.
 
 Kafka topic creation is disabled by default. Provision the main, `.retry`, and
 `.dlq` topics in production, with partitions and replication appropriate to
 the deployment. `CreateTopicsOnStartup` is intended only for local development
-and integration tests. The local Podman stack exposes Kafka on `localhost:9092`.
+and integration tests. Logical job queue names ending in `.retry` or `.dlq`
+are reserved, and job topics must not overlap the event topic family. The local Podman stack exposes Kafka on `localhost:9092`.
 
 Kafka does not provide RabbitMQ-style per-message TTL. BrokerNative retries are
 rounded to explicit 5s, 30s, 5m, or 30m tiers; requests beyond 30m are capped
