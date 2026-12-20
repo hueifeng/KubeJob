@@ -1,3 +1,5 @@
+using System.Text.Json;
+using KubeJob.Core.Transport;
 using KubeJob.ControlPlane.Telemetry;
 using KubeJob.Core.Runtime;
 using Microsoft.Extensions.Hosting;
@@ -24,8 +26,7 @@ public sealed class NoopWorkAvailableNotifier : IWorkAvailableNotifier
 
 /// <summary>
 /// Publishes PostgresManaged work-available wake signals from the transactional
-/// outbox. BrokerNative jobs bypass this service entirely and publish directly
-/// through IMessageTransportPublisher.
+/// outbox, as well as committed BrokerNative schedule occurrences.
 /// </summary>
 public sealed class OutboxPublisherService : BackgroundService
 {
@@ -35,6 +36,8 @@ public sealed class OutboxPublisherService : BackgroundService
     private readonly JobRuntimeOptions _options;
     private readonly ILogger<OutboxPublisherService> _logger;
     private readonly KubeJobControlPlaneMetrics? _metrics;
+    private readonly IMessageTransportRegistry? _transportRegistry;
+    private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web);
 
     public OutboxPublisherService(
         IOutboxStore store,
@@ -42,8 +45,10 @@ public sealed class OutboxPublisherService : BackgroundService
         OutboxPublisherSignal wake,
         IOptions<JobRuntimeOptions> options,
         ILogger<OutboxPublisherService> logger,
-        KubeJobControlPlaneMetrics? metrics = null)
+        KubeJobControlPlaneMetrics? metrics = null,
+        IMessageTransportRegistry? transportRegistry = null)
     {
+        _transportRegistry = transportRegistry;
         _store = store;
         _notifier = notifier;
         _wake = wake;
@@ -104,15 +109,22 @@ public sealed class OutboxPublisherService : BackgroundService
 
     private async Task WaitForWakeOrTimeoutAsync(TimeSpan timeout, CancellationToken cancellationToken)
     {
-        var delay = Task.Delay(timeout, cancellationToken);
-        var wake = _wake.Reader.WaitToReadAsync(cancellationToken).AsTask();
-        var first = await Task.WhenAny(wake, delay).ConfigureAwait(false);
-
-        if (first == wake && wake.IsCompletedSuccessfully && wake.Result)
+        using var wait = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var delay = Task.Delay(timeout, wait.Token);
+        var wake = _wake.Reader.WaitToReadAsync(wait.Token).AsTask();
+        try
         {
-            while (_wake.Reader.TryRead(out _))
+            var first = await Task.WhenAny(wake, delay).ConfigureAwait(false);
+            if (first == wake && await wake)
             {
+                while (_wake.Reader.TryRead(out _)) { }
             }
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+        finally
+        {
+            // Do not leave an orphan channel reader behind on every poll.
+            await wait.CancelAsync();
         }
     }
 
@@ -188,6 +200,12 @@ public sealed class OutboxPublisherService : BackgroundService
         OutboxMessageRecord message,
         CancellationToken cancellationToken)
     {
+        if (string.Equals(message.EventType, OutboxEventTypes.ScheduledBrokerJob, StringComparison.Ordinal))
+        {
+            await PublishScheduledJobAsync(message, cancellationToken);
+            return;
+        }
+
         if (!string.Equals(message.EventType, OutboxEventTypes.WorkAvailable, StringComparison.Ordinal))
         {
             _logger.LogWarning(
@@ -223,6 +241,35 @@ public sealed class OutboxPublisherService : BackgroundService
             _metrics.OutboxPublished(DateTimeOffset.UtcNow - message.AvailableAt);
         }
     }
+    private async ValueTask PublishScheduledJobAsync(OutboxMessageRecord row, CancellationToken cancellationToken)
+    {
+        ScheduledBrokerJob publication;
+        try
+        {
+            publication = JsonSerializer.Deserialize<ScheduledBrokerJob>(row.PayloadJson, SerializerOptions)
+                ?? throw new InvalidOperationException("Missing scheduled job payload.");
+            publication.Message.Validate();
+            if (!string.Equals(row.Queue, publication.Message.Queue, StringComparison.Ordinal))
+                throw new InvalidOperationException("Scheduled job queue does not match outbox.");
+            ArgumentException.ThrowIfNullOrWhiteSpace(publication.TransportId);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException)
+        {
+            throw new PermanentOutboxException($"Invalid scheduled job outbox row '{row.Id}'.", ex);
+        }
+
+        var publisher = (_transportRegistry ?? throw new InvalidOperationException("Missing transport registry."))
+            .GetRequiredPublisher(publication.TransportId);
+        var job = publication.Message;
+        await publisher.PublishAsync(new TransportPublishRequest(
+            TransportMessageKind.Job,
+            job.Queue,
+            new TransportMessage(job.MessageId, "kubejob.broker-native.job.v1",
+                JsonSerializer.SerializeToUtf8Bytes(job, SerializerOptions),
+                job.Headers, job.CorrelationId, job.PartitionKey),
+            RoutingKey: job.Queue), cancellationToken);
+    }
+
 }
 
 public sealed class RuntimeRetentionService : BackgroundService

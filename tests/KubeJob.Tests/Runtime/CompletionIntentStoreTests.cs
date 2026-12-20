@@ -25,6 +25,9 @@ public sealed class CompletionIntentStoreTests
         result.Accepted.Should().BeTrue();
         (await store.GetRunAsync(run.Id, CancellationToken.None))!.Phase.Should().Be(JobPhase.Succeeded);
         (await store.GetPendingAsync(10, CancellationToken.None)).Should().BeEmpty();
+        (await store.PersistAsync(request, CancellationToken.None)).Should().BeTrue();
+        (await store.FinalizeAsync(request, RetryPolicy, CancellationToken.None)).Should().Be(result);
+        (await store.PersistAsync(request with { Outcome = JobAttemptOutcome.PermanentFailure }, CancellationToken.None)).Should().BeFalse();
     }
 
     [Fact]

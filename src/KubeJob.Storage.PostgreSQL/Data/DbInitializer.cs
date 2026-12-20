@@ -6,7 +6,7 @@ namespace KubeJob.Storage.PostgreSQL.Data;
 
 public sealed class DbInitializer : IStorageInitializer
 {
-    public const int CurrentSchemaVersion = 16;
+    public const int CurrentSchemaVersion = 17;
 
     private readonly string _connectionString;
 
@@ -175,6 +175,13 @@ public sealed class DbInitializer : IStorageInitializer
                 CreatedAt TIMESTAMPTZ NOT NULL,
                 NextRetryAt TIMESTAMPTZ NOT NULL DEFAULT '-infinity',
                 RecoveryFailures INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS Kj2_CompletionReceipts (
+                AttemptId VARCHAR(64) PRIMARY KEY REFERENCES Kj2_JobAttempts(Id) ON DELETE CASCADE,
+                RequestJson JSONB NOT NULL,
+                ResultPhase INTEGER NOT NULL,
+                Requeued BOOLEAN NOT NULL
             );
 
             CREATE INDEX IF NOT EXISTS IX_Kj2_CompletionIntents_Retry
@@ -551,6 +558,22 @@ public sealed class DbInitializer : IStorageInitializer
                 transaction.Commit();
             }
 
+            if (appliedVersion < 17)
+            {
+                using var transaction = connection.BeginTransaction();
+                connection.Execute(@"
+                    CREATE TABLE IF NOT EXISTS Kj2_CompletionReceipts (
+                AttemptId VARCHAR(64) PRIMARY KEY REFERENCES Kj2_JobAttempts(Id) ON DELETE CASCADE,
+                RequestJson JSONB NOT NULL,
+                ResultPhase INTEGER NOT NULL,
+                Requeued BOOLEAN NOT NULL
+            );", transaction: transaction);
+                connection.Execute(
+                    "INSERT INTO Kj2_SchemaMigrations (Version, AppliedAt) VALUES (17, CURRENT_TIMESTAMP);",
+                    transaction: transaction);
+                transaction.Commit();
+            }
+
             if (appliedVersion > CurrentSchemaVersion)
             {
                 throw new InvalidOperationException(
@@ -585,6 +608,10 @@ public sealed class DbInitializer : IStorageInitializer
                 ('Kj2_CompletionIntents', 'FenceVersion'),
                 ('Kj2_CompletionIntents', 'NextRetryAt'),
                 ('Kj2_CompletionIntents', 'RecoveryFailures'),
+                ('Kj2_CompletionReceipts', 'AttemptId'),
+                ('Kj2_CompletionReceipts', 'RequestJson'),
+                ('Kj2_CompletionReceipts', 'ResultPhase'),
+                ('Kj2_CompletionReceipts', 'Requeued'),
                 ('Kj2_WorkerSessions', 'Epoch'),
                 ('Kj2_WorkerSessions', 'AvailableSlots'),
                 ('Kj2_WorkerSessions', 'ExecutionLane'),

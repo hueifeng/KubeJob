@@ -72,6 +72,13 @@ public sealed partial class PostgreSqlJobRuntimeStore : ICompletionIntentFinaliz
             transaction,
             cancellationToken: cancellationToken));
 
+        var receipt = await ReadCompletionReceiptAsync(connection, transaction, request.AttemptId, cancellationToken);
+        if (receipt is not null)
+        {
+            await transaction.CommitAsync(cancellationToken);
+            return receipt.Matches(request);
+        }
+
         var existing = await connection.QuerySingleOrDefaultAsync<CompletionIntentRow>(new CommandDefinition(@"
             SELECT AttemptId,
                    RunId,
@@ -223,6 +230,15 @@ public sealed partial class PostgreSqlJobRuntimeStore : ICompletionIntentFinaliz
             FOR UPDATE OF attempt, run;",
             new { request.AttemptId, request.RunId }, transaction,
             cancellationToken: cancellationToken));
+
+        var receipt = await ReadCompletionReceiptAsync(connection, transaction, request.AttemptId, cancellationToken);
+        if (receipt is not null)
+        {
+            await transaction.CommitAsync(cancellationToken);
+            return receipt.Matches(request)
+                ? new CompleteAttemptResponse(true, receipt.ResultPhase, receipt.Requeued)
+                : new CompleteAttemptResponse(false, receipt.ResultPhase, false, "conflicting_completion_receipt");
+        }
 
         var state = await connection.QuerySingleOrDefaultAsync<PersistedCompletionStateRow>(new CommandDefinition(@"
             SELECT intent.AttemptId,
@@ -401,6 +417,13 @@ public sealed partial class PostgreSqlJobRuntimeStore : ICompletionIntentFinaliz
             }
         }
 
+        await connection.ExecuteAsync(new CommandDefinition(@"
+            INSERT INTO Kj2_CompletionReceipts (AttemptId, RequestJson, ResultPhase, Requeued)
+            VALUES (@AttemptId, CAST(@RequestJson AS jsonb), @ResultPhase, @Requeued);",
+            new { request.AttemptId, RequestJson = JsonSerializer.Serialize(request, SerializerOptions),
+                ResultPhase = (int)phase, Requeued = requeued },
+            transaction, cancellationToken: cancellationToken));
+
         await DeleteCompletionIntentsAsync(
             connection,
             transaction,
@@ -408,6 +431,24 @@ public sealed partial class PostgreSqlJobRuntimeStore : ICompletionIntentFinaliz
             cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return new CompleteAttemptResponse(true, phase, requeued);
+    }
+
+    private static Task<CompletionReceiptRow?> ReadCompletionReceiptAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction,
+        string attemptId, CancellationToken cancellationToken) =>
+        connection.QuerySingleOrDefaultAsync<CompletionReceiptRow>(new CommandDefinition(@"
+            SELECT RequestJson::text AS RequestJson, ResultPhase, Requeued
+            FROM Kj2_CompletionReceipts WHERE AttemptId = @AttemptId;",
+            new { AttemptId = attemptId }, transaction, cancellationToken: cancellationToken));
+
+    private sealed class CompletionReceiptRow
+    {
+        public string RequestJson { get; set; } = "";
+        public JobPhase ResultPhase { get; set; }
+        public bool Requeued { get; set; }
+
+        public bool Matches(CompleteAttemptRequest request) =>
+            JsonSerializer.Deserialize<CompleteAttemptRequest>(RequestJson, SerializerOptions) == request;
     }
 
     public async ValueTask<IReadOnlyList<CompleteAttemptResponse>> FinalizeBatchAsync(

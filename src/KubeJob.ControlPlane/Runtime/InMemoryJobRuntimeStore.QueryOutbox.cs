@@ -66,7 +66,7 @@ public sealed partial class InMemoryJobRuntimeStore
                 message.ClaimToken = Guid.NewGuid().ToString("N");
             }
 
-            return ValueTask.FromResult<IReadOnlyList<OutboxMessageRecord>>(messages);
+            return ValueTask.FromResult<IReadOnlyList<OutboxMessageRecord>>(messages.Select(SnapshotOutbox).ToArray());
         }
     }
 
@@ -189,6 +189,7 @@ public sealed partial class InMemoryJobRuntimeStore
                 message.PublishAttempts++;
                 message.ClaimToken = Guid.NewGuid().ToString("N");
             }
+            claimedBatch = claimedBatch.Select(SnapshotOutbox).ToList();
         }
 
         var pendingPublish = new List<OutboxPublication>(claimedBatch.Count);
@@ -287,6 +288,17 @@ public sealed partial class InMemoryJobRuntimeStore
     {
         await dispatch(claimed, cancellationToken).ConfigureAwait(false);
     }
+
+    private static OutboxMessageRecord SnapshotOutbox(OutboxMessageRecord row) => new()
+    {
+        Id = row.Id, Queue = row.Queue, DeliveryProfile = row.DeliveryProfile,
+        ExecutionLane = row.ExecutionLane, ConsumerGroup = row.ConsumerGroup,
+        TransportId = row.TransportId, OrderingMode = row.OrderingMode,
+        PartitionKey = row.PartitionKey, EventType = row.EventType, PayloadJson = row.PayloadJson,
+        State = row.State, PublishAttempts = row.PublishAttempts, AvailableAt = row.AvailableAt,
+        CreatedAt = row.CreatedAt, PublishedAt = row.PublishedAt, ClaimToken = row.ClaimToken,
+        LastError = row.LastError
+    };
 
     private void FlushPublished(List<OutboxPublication> pendingPublish)
     {

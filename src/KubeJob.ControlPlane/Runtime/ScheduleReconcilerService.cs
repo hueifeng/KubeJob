@@ -1,6 +1,5 @@
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
 using KubeJob.Core.Client;
 using KubeJob.Core.Runtime;
 using KubeJob.Core.Scheduling;
@@ -13,8 +12,6 @@ namespace KubeJob.ControlPlane.Runtime;
 
 public sealed class ScheduleReconcilerService : BackgroundService
 {
-    private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web);
-
     private readonly IJobScheduleStore _store;
     private readonly JobRuntimeOptions _options;
     private readonly ILogger<ScheduleReconcilerService> _logger;
@@ -202,23 +199,17 @@ public sealed class ScheduleReconcilerService : BackgroundService
         CancellationToken cancellationToken)
     {
         var schedule = claim.Schedule;
-
+        ScheduledBrokerJob? publication = null;
         if (plan.CreateRun)
         {
             var transportId = runtime.TransportId
                 ?? throw new InvalidOperationException(
                     $"BrokerNative queue '{schedule.Queue}' does not have a transport configured.");
-            var transportRegistry = _transportRegistry
-                ?? throw new InvalidOperationException(
-                    "BrokerNative schedule dispatch requires IMessageTransportRegistry.");
-            var publisher = transportRegistry.GetRequiredPublisher(transportId);
+            // Fail early for an invalid route, but never send from the scheduler.
+            (_transportRegistry ?? throw new InvalidOperationException(
+                "BrokerNative schedule dispatch requires IMessageTransportRegistry."))
+                .GetRequiredPublisher(transportId);
 
-            // The occurrence id is deterministic for (ScheduleId, ScheduledFor).
-            // If the process crashes after broker confirmation but before the
-            // schedule cursor commit, the same occurrence is redelivered with
-            // the same MessageId/IdempotencyKey. That is deliberate
-            // at-least-once behavior and avoids the opposite, lossy ordering of
-            // committing the cursor before publishing.
             var message = new BrokerNativeJobMessage
             {
                 MessageId = occurrenceId,
@@ -238,25 +229,11 @@ public sealed class ScheduleReconcilerService : BackgroundService
                 }
             };
             message.Validate();
-
-            await publisher.PublishAsync(
-                new TransportPublishRequest(
-                    TransportMessageKind.Job,
-                    schedule.Queue,
-                    new TransportMessage(
-                        occurrenceId,
-                        "kubejob.broker-native.job.v1",
-                        JsonSerializer.SerializeToUtf8Bytes(message, SerializerOptions),
-                        message.Headers,
-                        message.CorrelationId,
-                        message.PartitionKey),
-                    RoutingKey: schedule.Queue),
-                cancellationToken);
+            publication = new ScheduledBrokerJob(transportId, message);
         }
 
-        // BrokerNative execution authority is the broker, so the schedule store
-        // advances only its scheduler cursor and never creates JobRun/Attempt/
-        // Outbox state for this occurrence.
+        // The store fences the claim and commits the cursor and publication
+        // together. The outbox publishes only committed occurrences.
         await _store.CommitFireAsync(
             new CommitScheduleFireCommand(
                 schedule.Id,
@@ -266,7 +243,10 @@ public sealed class ScheduleReconcilerService : BackgroundService
                 plan.NextFireAt,
                 false,
                 occurrenceId,
-                idempotencyKey),
+                idempotencyKey)
+            {
+                BrokerPublication = publication
+            },
             cancellationToken);
     }
 

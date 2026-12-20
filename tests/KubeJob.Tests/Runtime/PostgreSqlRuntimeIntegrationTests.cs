@@ -146,7 +146,8 @@ public sealed class PostgreSqlRuntimeIntegrationTests : IAsyncLifetime
                 UPDATE Kj2_JobAttempts SET Phase = 0 WHERE Id = @id;
                 DROP INDEX IF EXISTS IX_Kj2_CompletionIntents_Retry;
                 ALTER TABLE Kj2_CompletionIntents DROP COLUMN NextRetryAt, DROP COLUMN RecoveryFailures;
-                DELETE FROM Kj2_SchemaMigrations WHERE Version = 16;
+                DROP TABLE IF EXISTS Kj2_CompletionReceipts;
+                DELETE FROM Kj2_SchemaMigrations WHERE Version >= 16;
                 INSERT INTO Kj2_SchemaMigrations (Version, AppliedAt)
                     VALUES (15, CURRENT_TIMESTAMP) ON CONFLICT DO NOTHING;";
             command.Parameters.AddWithValue("id", claim.AttemptId);
@@ -1039,6 +1040,56 @@ public sealed class PostgreSqlRuntimeIntegrationTests : IAsyncLifetime
     }
 
     #endif
+    [Fact]
+    public async Task Broker_schedule_occurrence_is_committed_only_by_current_claim()
+    {
+        if (!Enabled) return;
+        var store = _store!;
+        var due = DateTimeOffset.UtcNow.AddMinutes(-1);
+        await store.UpsertAsync(NewSchedule(due), CancellationToken.None);
+        var claim = (await store.ClaimDueAsync(DateTimeOffset.UtcNow,
+            TimeSpan.FromSeconds(30), 1, CancellationToken.None)).Single();
+        var occurrence = ScheduleReconcilerService.CreateOccurrenceId(claim.Schedule.Id, claim.Schedule.NextFireAt);
+        var command = new CommitScheduleFireCommand(claim.Schedule.Id, claim.ClaimToken,
+            claim.ExpectedVersion, claim.Schedule.NextFireAt, due.AddMinutes(5), false, occurrence, occurrence)
+        {
+            BrokerPublication = new ScheduledBrokerJob("test", new BrokerNativeJobMessage
+            {
+                MessageId = occurrence, JobKey = claim.Schedule.JobKey, Queue = claim.Schedule.Queue,
+                PayloadJson = "{}", EnqueuedAt = DateTimeOffset.UtcNow, Attempt = 1,
+                MaxAttempts = 1, TimeoutSeconds = 30
+            })
+        };
+        await store.CommitFireAsync(command with { ClaimToken = "stale" }, CancellationToken.None);
+        (await store.ClaimPendingAsync(DateTimeOffset.UtcNow, TimeSpan.FromSeconds(30), 10, CancellationToken.None))
+            .Should().BeEmpty();
+        await store.CommitFireAsync(command, CancellationToken.None);
+        await store.CommitFireAsync(command, CancellationToken.None);
+        (await store.GetRunAsync(occurrence, CancellationToken.None)).Should().BeNull();
+        (await store.GetAsync(claim.Schedule.Id, CancellationToken.None))!.LastFireAt!.Value
+            .Should().BeCloseTo(claim.Schedule.NextFireAt, TimeSpan.FromMicroseconds(1));
+        var rows = await store.ClaimPendingAsync(DateTimeOffset.UtcNow, TimeSpan.FromSeconds(30), 10, CancellationToken.None);
+        rows.Should().ContainSingle().Which.EventType.Should().Be(OutboxEventTypes.ScheduledBrokerJob);
+    }
+
+    [Fact]
+    public async Task Completed_intent_replays_exact_receipt_after_finalization()
+    {
+        if (!Enabled) return;
+        var store = _store!;
+        var run = (await store.SubmitAsync(NewSubmission(), CancellationToken.None)).Run;
+        var worker = await RegisterAsync(store, "receipt-worker", "receipt-session");
+        var claim = (await store.ClaimAsync(Claim(worker), TimeSpan.FromMinutes(1), 1, CancellationToken.None)).Single();
+        var request = Completion(worker, claim, JobAttemptOutcome.Succeeded);
+        (await store.PersistAsync(request, CancellationToken.None)).Should().BeTrue();
+        var original = await store.FinalizeAsync(request, TestRetryPolicy, CancellationToken.None);
+        original.Accepted.Should().BeTrue();
+        (await store.PersistAsync(request, CancellationToken.None)).Should().BeTrue();
+        (await store.FinalizeAsync(request, TestRetryPolicy, CancellationToken.None)).Should().Be(original);
+        (await store.PersistAsync(request with { Outcome = JobAttemptOutcome.TimedOut }, CancellationToken.None)).Should().BeFalse();
+        (await store.GetRunAsync(run.Id, CancellationToken.None))!.Phase.Should().Be(JobPhase.Succeeded);
+    }
+
     [Fact]
     public async Task Schedule_fire_advances_cursor_and_writes_run_and_outbox_atomically()
     {

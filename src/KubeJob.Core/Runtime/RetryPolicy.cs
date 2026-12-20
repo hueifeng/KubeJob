@@ -114,5 +114,7 @@ public sealed record RetryPolicy(
     }
 
     private static TimeSpan TimeSpanFromSeconds(double seconds) =>
-        TimeSpan.FromSeconds(Math.Clamp(seconds, 0, TimeSpan.MaxValue.TotalSeconds));
+        seconds >= TimeSpan.MaxValue.TotalSeconds
+            ? TimeSpan.MaxValue
+            : TimeSpan.FromSeconds(Math.Max(0, seconds));
 }
