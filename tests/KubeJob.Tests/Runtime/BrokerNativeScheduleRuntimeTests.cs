@@ -43,9 +43,20 @@ public sealed class BrokerNativeScheduleRuntimeTests
             resolver,
             registry);
 
+        using var outboxService = new OutboxPublisherService(store, new NoopWorkAvailableNotifier(),
+            new OutboxPublisherSignal(), runtimeOptions, NullLogger<OutboxPublisherService>.Instance,
+            transportRegistry: registry);
         await service.StartAsync(CancellationToken.None);
         try
         {
+            await EventuallyAsync(async () =>
+            {
+                var persisted = await store.GetAsync(schedule.Id, CancellationToken.None);
+                return persisted?.LastFireAt == due && persisted.NextFireAt > due;
+            });
+            publisher.Published.Task.IsCompleted.Should().BeFalse("the reconciler only commits the outbox");
+
+            await outboxService.StartAsync(CancellationToken.None);
             var request = await publisher.Published.Task.WaitAsync(TimeSpan.FromSeconds(5));
             request.Kind.Should().Be(TransportMessageKind.Job);
             request.Destination.Should().Be("reports");
@@ -72,17 +83,22 @@ public sealed class BrokerNativeScheduleRuntimeTests
             var occurrenceId = ScheduleReconcilerService.CreateOccurrenceId(schedule.Id, due);
             (await store.GetRunAsync(occurrenceId, CancellationToken.None)).Should().BeNull();
 
+            // Broker confirmation precedes the durable outbox acknowledgement.
+            // Wait for the latter rather than reclaiming a still-owned row with a future clock.
+            await EventuallyAsync(async () => await store.DeletePublishedOutboxAsync(
+                DateTimeOffset.UtcNow.AddMinutes(1), 10, CancellationToken.None) == 1);
             var outbox = await store.ClaimPendingAsync(
                 DateTimeOffset.UtcNow.AddMinutes(1),
                 TimeSpan.FromSeconds(5),
                 10,
                 CancellationToken.None);
             outbox.Should().BeEmpty(
-                "BrokerNative schedule occurrences are published directly and must not create managed work outbox rows");
+                "the committed occurrence was published and no managed work row was created");
         }
         finally
         {
             await service.StopAsync(CancellationToken.None);
+            await outboxService.StopAsync(CancellationToken.None);
         }
     }
 

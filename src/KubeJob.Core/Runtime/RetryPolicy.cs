@@ -25,6 +25,9 @@ public sealed record RetryPolicy(
     double Multiplier = 2.0,
     double JitterRatio = 0.0)
 {
+    /// <summary>Operational maximum for a scheduled retry; prevents timestamp overflow.</summary>
+    public static readonly TimeSpan MaximumSupportedDelay = TimeSpan.FromDays(365);
+
     /// <summary>Returns whether another attempt may be scheduled.</summary>
     public bool CanRetry(int attemptNumber, int maxAttempts)
     {
@@ -47,8 +50,9 @@ public sealed record RetryPolicy(
             BackoffStrategy.Linear => TimeSpanFromSeconds(
                 BaseDelay.TotalSeconds * attemptCount),
             BackoffStrategy.ExponentialWithJitter => AddFullJitter(
-                TimeSpanFromSeconds(
-                    BaseDelay.TotalSeconds * Math.Pow(Multiplier, Math.Max(0, attemptCount - 1))),
+                TimeSpanFromSeconds(Math.Min(
+                    Math.Min(MaxDelay.TotalSeconds, MaximumSupportedDelay.TotalSeconds),
+                    BaseDelay.TotalSeconds * Math.Pow(Multiplier, Math.Max(0, attemptCount - 1)))),
                 random),
             _ => throw new ArgumentOutOfRangeException(nameof(Strategy), Strategy, null)
         };
@@ -60,9 +64,10 @@ public sealed record RetryPolicy(
             delay = TimeSpanFromSeconds(delay.TotalSeconds * jitterFactor);
         }
 
-        if (delay > MaxDelay)
+        var limit = MaxDelay < MaximumSupportedDelay ? MaxDelay : MaximumSupportedDelay;
+        if (delay > limit)
         {
-            delay = MaxDelay;
+            delay = limit;
         }
 
         return delay;
@@ -81,9 +86,24 @@ public sealed record RetryPolicy(
 
     public void Validate()
     {
+        if (!Enum.IsDefined(Strategy))
+        {
+            throw new InvalidOperationException("RetryPolicy.Strategy is invalid.");
+        }
+
+        if (!double.IsFinite(Multiplier) || !double.IsFinite(JitterRatio))
+        {
+            throw new InvalidOperationException("RetryPolicy numeric options must be finite.");
+        }
+
         if (BaseDelay <= TimeSpan.Zero)
         {
             throw new InvalidOperationException("RetryPolicy.BaseDelay must be positive.");
+        }
+
+        if (MaxDelay > MaximumSupportedDelay)
+        {
+            throw new InvalidOperationException("RetryPolicy.MaxDelay must not exceed 365 days.");
         }
 
         if (MaxDelay < BaseDelay)
@@ -104,5 +124,7 @@ public sealed record RetryPolicy(
     }
 
     private static TimeSpan TimeSpanFromSeconds(double seconds) =>
-        TimeSpan.FromSeconds(Math.Clamp(seconds, 0, TimeSpan.MaxValue.TotalSeconds));
+        seconds >= TimeSpan.MaxValue.TotalSeconds
+            ? TimeSpan.MaxValue
+            : TimeSpan.FromSeconds(Math.Max(0, seconds));
 }

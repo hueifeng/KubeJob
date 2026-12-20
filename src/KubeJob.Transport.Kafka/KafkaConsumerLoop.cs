@@ -20,11 +20,15 @@ internal static class KafkaConsumerLoop
         string deliveryName,
         CancellationToken stoppingToken)
     {
+        var dispatcher = new KafkaPartitionDispatcher(maxConcurrency, logger);
         using var consumer = new ConsumerBuilder<string, byte[]>(
                 KafkaClientOptions.CreateConsumerConfig(options, consumerGroup))
+            .SetPartitionsRevokedHandler((_, partitions) =>
+                dispatcher.Revoke(partitions.Select(partition => partition.TopicPartition)))
+            .SetPartitionsLostHandler((_, partitions) =>
+                dispatcher.Revoke(partitions.Select(partition => partition.TopicPartition)))
             .Build();
         consumer.Subscribe(sourceTopics);
-        var dispatcher = new KafkaPartitionDispatcher(maxConcurrency);
 
         try
         {
@@ -47,7 +51,9 @@ internal static class KafkaConsumerLoop
         }
         finally
         {
-            try { await dispatcher.DrainAsync(); } catch (OperationCanceledException) { }
+            // Do not wait indefinitely for an uncooperative handler and do not
+            // acknowledge unfinished work. It will be redelivered by Kafka.
+            dispatcher.Stop();
             consumer.Close();
         }
 

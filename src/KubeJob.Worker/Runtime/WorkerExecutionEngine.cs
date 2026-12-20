@@ -25,7 +25,10 @@ public sealed record WorkerExecutionRequest(
     CancellationToken WorkerStoppingToken,
     int? ConsumerIndex = null,
     string? LeaseToken = null,
-    long FenceVersion = 0);
+    long FenceVersion = 0)
+{
+    public string? IdempotencyKey { get; init; }
+}
 
 /// <summary>
 /// Normalized handler result. It intentionally contains no lease, database,
@@ -94,6 +97,7 @@ public sealed class WorkerExecutionEngine : IWorkerExecutionEngine
             {
                 RunId = request.RunId,
                 AttemptId = request.AttemptId,
+                IdempotencyKey = request.IdempotencyKey,
                 AttemptNumber = request.AttemptNumber,
                 LeaseToken = request.LeaseToken,
                 FenceVersion = request.FenceVersion,

@@ -87,6 +87,9 @@ public sealed class EventExecutionContext
 {
     public required string EventId { get; init; }
 
+    /// <summary>Stable application-supplied key, if present.</summary>
+    public string? IdempotencyKey { get; init; }
+
     public required string Topic { get; init; }
 
     public required string RoutingKey { get; init; }

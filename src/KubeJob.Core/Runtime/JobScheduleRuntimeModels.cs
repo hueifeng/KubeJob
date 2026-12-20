@@ -49,4 +49,10 @@ public sealed record CommitScheduleFireCommand(
     DateTimeOffset NextFireAt,
     bool CreateRun,
     string RunId,
-    string IdempotencyKey);
+    string IdempotencyKey)
+{
+    /// <summary>Durable broker publication committed with the schedule cursor (no managed Run).</summary>
+    public ScheduledBrokerJob? BrokerPublication { get; init; }
+}
+
+public sealed record ScheduledBrokerJob(string TransportId, BrokerNativeJobMessage Message);

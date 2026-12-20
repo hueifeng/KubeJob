@@ -56,6 +56,9 @@ public static class OutboxEventTypes
     /// <summary>Non-authoritative hint that a logical queue may have claimable work.</summary>
     public const string WorkAvailable = "work-available";
 
+    /// <summary>Durable BrokerNative schedule occurrence, independent of managed Run state.</summary>
+    public const string ScheduledBrokerJob = "scheduled-broker-job";
+
 }
 
 /// <summary>

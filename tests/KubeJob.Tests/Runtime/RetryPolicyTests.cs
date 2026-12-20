@@ -32,6 +32,15 @@ public sealed class RetryPolicyTests
     }
 
     [Fact]
+    public void Very_large_exponent_saturates_without_overflow()
+    {
+        var policy = new RetryPolicy(BackoffStrategy.Exponential, TimeSpan.FromSeconds(1), TimeSpan.FromMinutes(1));
+        policy.ComputeDelay(int.MaxValue).Should().Be(TimeSpan.FromMinutes(1));
+        (policy with { MaxDelay = TimeSpan.MaxValue }).Invoking(x => x.Validate())
+            .Should().Throw<InvalidOperationException>();
+    }
+
+    [Fact]
     public void Exponential_strategy_clamps_at_max_delay()
     {
         var policy = new RetryPolicy(
@@ -83,6 +92,15 @@ public sealed class RetryPolicyTests
         var act = policy.Validate;
 
         act.Should().Throw<InvalidOperationException>();
+    }
+
+    [Fact]
+    public void Validate_rejects_unknown_strategy_and_nonfinite_parameters()
+    {
+        var valid = new RetryPolicy(BackoffStrategy.Exponential, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5));
+        (valid with { Strategy = (BackoffStrategy)999 }).Invoking(x => x.Validate()).Should().Throw<InvalidOperationException>();
+        (valid with { Multiplier = double.NaN }).Invoking(x => x.Validate()).Should().Throw<InvalidOperationException>();
+        (valid with { JitterRatio = double.PositiveInfinity }).Invoking(x => x.Validate()).Should().Throw<InvalidOperationException>();
     }
 
     public static IEnumerable<object[]> InvalidPolicies()

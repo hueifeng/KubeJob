@@ -69,9 +69,8 @@ public sealed class KafkaBrokerNativeEventConsumerService : BackgroundService
         var topics = new[]
         {
             _options.EventTopic,
-            _options.GetEventRetryTopic(group.Capability),
             _options.GetEventDeadLetterTopic(group.Capability)
-        };
+        }.Concat(_options.GetEventRetryTopics(group.Capability)).ToArray();
         while (!stoppingToken.IsCancellationRequested)
         {
             try
@@ -96,7 +95,7 @@ public sealed class KafkaBrokerNativeEventConsumerService : BackgroundService
         await KafkaConsumerLoop.RunAsync(
             _options,
             _options.GetEventConsumerGroup(group.Capability),
-            [_options.EventTopic, _options.GetEventRetryTopic(group.Capability)],
+            new[] { _options.EventTopic }.Concat(_options.GetEventRetryTopics(group.Capability)).ToArray(),
             _worker.MaxConcurrentJobs,
             (delivery, token) => ProcessAsync(group, delivery, token),
             _logger,
@@ -109,7 +108,6 @@ public sealed class KafkaBrokerNativeEventConsumerService : BackgroundService
         ConsumeResult<string, byte[]> record,
         CancellationToken stoppingToken)
     {
-        await WaitForRetryDueAsync(record.Message.Headers, stoppingToken);
         BrokerNativeEventMessage message;
         try
         {
@@ -133,30 +131,25 @@ public sealed class KafkaBrokerNativeEventConsumerService : BackgroundService
             return;
         }
 
-        if (await _inbox.IsProcessedAsync(message.EventId, group.Capability, stoppingToken))
+        var result = await _inbox.ExecuteOnceAsync(message.EventId, group.Capability,
+            token => _processor.ProcessAsync(message, subscription, CancellationToken.None, token),
+            execution => execution.Execution.Outcome == JobAttemptOutcome.Succeeded,
+            stoppingToken);
+        stoppingToken.ThrowIfCancellationRequested();
+        if (result is null || result.Disposition == BrokerNativeMessageDisposition.Ack)
         {
-            _logger.LogDebug(
-                "Kafka Event {EventId} was already processed by capability {Capability}; committing duplicate delivery",
-                message.EventId,
-                group.Capability);
-            return;
-        }
-
-        var result = await _processor.ProcessAsync(message, subscription, CancellationToken.None, stoppingToken);
-        if (result.Disposition == BrokerNativeMessageDisposition.Ack)
-        {
-            await _inbox.MarkProcessedAsync(message.EventId, group.Capability, stoppingToken);
             return;
         }
 
         if (result.Disposition == BrokerNativeMessageDisposition.Retry && result.RetryMessage is not null)
         {
+            var delay = _options.GetRetryDelay(result.RetryMessage.RetryPolicy, message.Attempt);
             await PublishAsync(
                 record,
-                _options.GetEventRetryTopic(group.Capability),
+                _options.GetEventRetryTopic(group.Capability, delay),
                 stoppingToken,
                 JsonSerializer.SerializeToUtf8Bytes(result.RetryMessage, SerializerOptions),
-                DateTimeOffset.UtcNow + _options.GetRetryDelay(result.RetryMessage.RetryPolicy, message.Attempt));
+                DateTimeOffset.UtcNow + delay);
             return;
         }
 
@@ -180,15 +173,6 @@ public sealed class KafkaBrokerNativeEventConsumerService : BackgroundService
             Value = body ?? record.Message.Value,
             Headers = headers
         }, cancellationToken);
-    }
-
-    private static async Task WaitForRetryDueAsync(Headers? headers, CancellationToken cancellationToken)
-    {
-        var notBefore = KafkaMessageHeaders.GetNotBefore(headers);
-        if (notBefore is { } due && due > DateTimeOffset.UtcNow)
-        {
-            await Task.Delay(due - DateTimeOffset.UtcNow, cancellationToken);
-        }
     }
 
     private static SubscriptionGroup CreateGroup(string capability, IEnumerable<EventSubscriptionDefinition> definitions)

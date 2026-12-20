@@ -64,6 +64,7 @@ public sealed partial class InMemoryJobRuntimeStore
                     foreach (var attemptId in attemptIds)
                     {
                         _attempts.Remove(attemptId);
+                        _completionReceipts.Remove(attemptId);
                     }
 
                     _attemptIdsByRun.Remove(run.Id);

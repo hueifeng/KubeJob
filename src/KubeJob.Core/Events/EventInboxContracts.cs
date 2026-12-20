@@ -15,6 +15,20 @@ public interface IEventInboxStore
         string eventId,
         string consumerName,
         CancellationToken cancellationToken = default);
+
+    /// <summary>Execute once and persist successful processing. Custom stores should override
+    /// this operation atomically; the default preserves the legacy check/mark contract only.</summary>
+    async ValueTask<T?> ExecuteOnceAsync<T>(string eventId, string consumerName,
+        Func<CancellationToken, ValueTask<T>> execute, Func<T, bool> shouldCommit,
+        CancellationToken cancellationToken = default) where T : class
+    {
+        if (await IsProcessedAsync(eventId, consumerName, cancellationToken)) return null;
+        var result = await execute(cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (shouldCommit(result))
+            await MarkProcessedAsync(eventId, consumerName, cancellationToken);
+        return result;
+    }
 }
 
 /// <summary>

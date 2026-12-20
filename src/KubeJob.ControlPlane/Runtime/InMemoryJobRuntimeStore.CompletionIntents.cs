@@ -5,7 +5,12 @@ namespace KubeJob.ControlPlane.Runtime;
 
 public sealed partial class InMemoryJobRuntimeStore : ICompletionIntentFinalizer
 {
+    private readonly Dictionary<string, (CompleteAttemptRequest Request, CompleteAttemptResponse Response)> _completionReceipts = new(StringComparer.Ordinal);
+
     private readonly Dictionary<string, DateTimeOffset> _completionIntentCreatedAt =
+        new(StringComparer.Ordinal);
+
+    private readonly Dictionary<string, DateTimeOffset> _completionIntentRetryAt =
         new(StringComparer.Ordinal);
 
     public ValueTask<bool> PersistAsync(
@@ -13,11 +18,19 @@ public sealed partial class InMemoryJobRuntimeStore : ICompletionIntentFinalizer
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (!Enum.IsDefined(request.Outcome))
+        {
+            return ValueTask.FromResult(false);
+        }
+
         lock (_gate)
         {
             // AttemptId is the idempotency key. Once an intent exists it is
             // immutable: a retry must carry the exact same completion payload,
             // not merely the same lease/fence identity.
+            if (_completionReceipts.TryGetValue(request.AttemptId, out var receipt))
+                return ValueTask.FromResult(receipt.Request == request);
+
             if (_completionIntents.TryGetValue(request.AttemptId, out var existingIntent))
             {
                 return ValueTask.FromResult(CompletionIntentMatches(existingIntent, request));
@@ -68,7 +81,11 @@ public sealed partial class InMemoryJobRuntimeStore : ICompletionIntentFinalizer
             // detection so recovery can also clean up intents whose backing Run
             // was changed by an operator or older runtime version.
             return ValueTask.FromResult<IReadOnlyList<CompleteAttemptRequest>>(
-                _completionIntents.Values.Take(batchSize).ToArray());
+                _completionIntents.Values
+                    .Where(intent => _completionIntentRetryAt.GetValueOrDefault(intent.AttemptId) <= DateTimeOffset.UtcNow)
+                    .OrderBy(intent => _completionIntentRetryAt.GetValueOrDefault(intent.AttemptId))
+                    .ThenBy(intent => _completionIntentCreatedAt.GetValueOrDefault(intent.AttemptId))
+                    .Take(batchSize).ToArray());
         }
     }
 
@@ -80,6 +97,13 @@ public sealed partial class InMemoryJobRuntimeStore : ICompletionIntentFinalizer
         cancellationToken.ThrowIfCancellationRequested();
         lock (_gate)
         {
+            if (_completionReceipts.TryGetValue(request.AttemptId, out var receipt))
+            {
+                return ValueTask.FromResult(receipt.Request == request
+                    ? receipt.Response
+                    : new CompleteAttemptResponse(false, receipt.Response.Phase, false, "conflicting_completion_receipt"));
+            }
+
             _completionIntents.TryGetValue(request.AttemptId, out var persisted);
             _runs.TryGetValue(request.RunId, out var run);
             _attempts.TryGetValue(request.AttemptId, out var attempt);
@@ -111,6 +135,14 @@ public sealed partial class InMemoryJobRuntimeStore : ICompletionIntentFinalizer
                 : persisted.FailureMessage;
             var now = DateTimeOffset.UtcNow;
 
+            // Compute retry timing before mutating either record so a bad
+            // policy cannot strand the in-memory attempt in a half-finalized state.
+            var retryAt = !run.CancelRequested
+                && effectiveOutcome is (JobAttemptOutcome.RetryableFailure or JobAttemptOutcome.TimedOut)
+                && run.AttemptCount < run.MaxAttempts
+                    ? now.Add((run.RetryPolicy ?? retryPolicy).ComputeDelay(run.AttemptCount))
+                    : (DateTimeOffset?)null;
+
             attempt.CompletedAt = now;
             attempt.FailureCode = effectiveFailureCode;
             attempt.FailureMessage = effectiveFailureMessage;
@@ -124,40 +156,34 @@ public sealed partial class InMemoryJobRuntimeStore : ICompletionIntentFinalizer
                     now,
                     effectiveFailureCode ?? "canceled",
                     effectiveFailureMessage);
-                RemoveCompletionIntent(request);
-                return ValueTask.FromResult(new CompleteAttemptResponse(true, run.Phase, false));
+                return RecordCompletionReceipt(request, new CompleteAttemptResponse(true, run.Phase, false));
             }
 
             switch (effectiveOutcome)
             {
                 case JobAttemptOutcome.Succeeded:
                     MakeTerminal(run, JobPhase.Succeeded, now, null, null);
-                    RemoveCompletionIntent(request);
-                    return ValueTask.FromResult(new CompleteAttemptResponse(true, run.Phase, false));
+                    return RecordCompletionReceipt(request, new CompleteAttemptResponse(true, run.Phase, false));
 
                 case JobAttemptOutcome.PermanentFailure:
                     MakeTerminal(run, JobPhase.Failed, now, effectiveFailureCode, effectiveFailureMessage);
-                    RemoveCompletionIntent(request);
-                    return ValueTask.FromResult(new CompleteAttemptResponse(true, run.Phase, false));
+                    return RecordCompletionReceipt(request, new CompleteAttemptResponse(true, run.Phase, false));
 
                 case JobAttemptOutcome.RetryableFailure:
                 case JobAttemptOutcome.TimedOut:
                     if (run.AttemptCount < run.MaxAttempts)
                     {
-                        var effectivePolicy = run.RetryPolicy ?? retryPolicy;
                         Requeue(
                             run,
-                            now.Add(effectivePolicy.ComputeDelay(run.AttemptCount)),
+                            retryAt!.Value,
                             effectiveFailureCode,
                             effectiveFailureMessage);
                         AddWorkAvailableOutbox(run, now);
-                        RemoveCompletionIntent(request);
-                        return ValueTask.FromResult(new CompleteAttemptResponse(true, run.Phase, true));
+                        return RecordCompletionReceipt(request, new CompleteAttemptResponse(true, run.Phase, true));
                     }
 
                     MakeTerminal(run, JobPhase.Dead, now, effectiveFailureCode, effectiveFailureMessage);
-                    RemoveCompletionIntent(request);
-                    return ValueTask.FromResult(new CompleteAttemptResponse(true, run.Phase, false));
+                    return RecordCompletionReceipt(request, new CompleteAttemptResponse(true, run.Phase, false));
 
                 default:
                     throw new ArgumentOutOfRangeException(nameof(effectiveOutcome), effectiveOutcome, null);
@@ -195,10 +221,33 @@ public sealed partial class InMemoryJobRuntimeStore : ICompletionIntentFinalizer
         && string.Equals(persisted.FailureCode, request.FailureCode, StringComparison.Ordinal)
         && string.Equals(persisted.FailureMessage, request.FailureMessage, StringComparison.Ordinal);
 
+    private ValueTask<CompleteAttemptResponse> RecordCompletionReceipt(
+        CompleteAttemptRequest request, CompleteAttemptResponse response)
+    {
+        _completionReceipts.Add(request.AttemptId, (request, response));
+        RemoveCompletionIntent(request);
+        return ValueTask.FromResult(response);
+    }
+
     private void RemoveCompletionIntent(CompleteAttemptRequest request)
     {
         _completionIntents.Remove(request.AttemptId);
         _completionIntentCreatedAt.Remove(request.AttemptId);
+        _completionIntentRetryAt.Remove(request.AttemptId);
+    }
+
+    public ValueTask DeferAsync(string attemptId, TimeSpan delay, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            if (_completionIntents.ContainsKey(attemptId))
+            {
+                _completionIntentRetryAt[attemptId] = DateTimeOffset.UtcNow.Add(delay);
+            }
+        }
+
+        return ValueTask.CompletedTask;
     }
 
     public ValueTask RemoveAsync(string attemptId, CancellationToken cancellationToken)
@@ -209,6 +258,7 @@ public sealed partial class InMemoryJobRuntimeStore : ICompletionIntentFinalizer
         {
             _completionIntents.Remove(attemptId);
             _completionIntentCreatedAt.Remove(attemptId);
+            _completionIntentRetryAt.Remove(attemptId);
         }
 
         return ValueTask.CompletedTask;

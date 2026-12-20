@@ -59,7 +59,11 @@ public sealed record ClaimedJob(
     int TimeoutSeconds,
     ExecutionOrderingMode OrderingMode = ExecutionOrderingMode.Parallel,
     DateTimeOffset AvailableAt = default,
-    long FenceVersion = 0);
+    long FenceVersion = 0)
+{
+    /// <summary>Stable application idempotency key carried to the handler.</summary>
+    public string? IdempotencyKey { get; init; }
+}
 
 public sealed record ClaimJobsResponse(IReadOnlyList<ClaimedJob> Jobs);
 

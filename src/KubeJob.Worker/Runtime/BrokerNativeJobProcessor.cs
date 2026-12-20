@@ -23,20 +23,23 @@ public sealed record BrokerNativeProcessingResult(
 
 /// <summary>
 /// Converts a self-contained BrokerNative message into the common worker
-/// execution pipeline. This type deliberately has no IWorkerRuntimeClient,
-/// control-plane, lease, or database dependency.
+/// execution pipeline. This type has no control-plane or lease dependency;
+/// an optional Inbox seam suppresses durable duplicate deliveries.
 /// </summary>
 public sealed class BrokerNativeJobProcessor
 {
     private readonly IWorkerExecutionEngine _executionEngine;
     private readonly KubeJobWorkerOptions _worker;
+    private readonly IBrokerNativeJobInboxStore? _inbox;
     private readonly string _processSessionId = $"broker-{Guid.NewGuid():N}";
     private readonly string _hostName = Environment.MachineName;
 
     public BrokerNativeJobProcessor(
         IWorkerExecutionEngine executionEngine,
-        IOptions<KubeJobWorkerOptions> worker)
+        IOptions<KubeJobWorkerOptions> worker,
+        IBrokerNativeJobInboxStore? inbox = null)
     {
+        _inbox = inbox;
         _executionEngine = executionEngine;
         _worker = worker.Value;
         _worker.Validate();
@@ -58,8 +61,7 @@ public sealed class BrokerNativeJobProcessor
                 $"Worker is not configured for queue '{message.Queue}'.");
         }
 
-        var execution = await _executionEngine.ExecuteAsync(
-            new WorkerExecutionRequest(
+        var request = new WorkerExecutionRequest(
                 message.MessageId,
                 $"{message.MessageId}:{message.Attempt}",
                 message.Attempt,
@@ -73,7 +75,18 @@ public sealed class BrokerNativeJobProcessor
                     _hostName,
                     _worker.BuildId),
                 attemptCancellationToken,
-                workerStoppingToken));
+                workerStoppingToken)
+            {
+                IdempotencyKey = message.IdempotencyKey
+            };
+        var execution = _inbox is null
+            ? await _executionEngine.ExecuteAsync(request)
+            : await _inbox.ExecuteOnceAsync(message.Queue, message.MessageId,
+                token => _executionEngine.ExecuteAsync(request with { WorkerStoppingToken = token }),
+                result => result.Outcome == JobAttemptOutcome.Succeeded, workerStoppingToken);
+        // A prior committed delivery is a successful acknowledgement, not a
+        // second execution. This remains optional for storage-free workers.
+        execution ??= new WorkerExecutionResult(JobAttemptOutcome.Succeeded);
 
         // Shutdown/drain is not a job outcome. Let the broker adapter leave the
         // delivery unacked so RabbitMQ/Kafka can hand it to another worker.

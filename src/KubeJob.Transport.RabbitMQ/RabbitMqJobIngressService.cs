@@ -41,6 +41,7 @@ public sealed class RabbitMqJobIngressService : BackgroundService
             try
             {
                 await ConsumeUntilStoppedAsync(stoppingToken);
+                await Task.Delay(_options.ReconnectDelay, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -66,13 +67,14 @@ public sealed class RabbitMqJobIngressService : BackgroundService
             ConsumerDispatchConcurrency = _options.ConsumerDispatchConcurrency == 0
                 ? Math.Min(_options.PrefetchCount, (ushort)_options.SubmissionBatchSize)
                 : _options.ConsumerDispatchConcurrency,
-            AutomaticRecoveryEnabled = true,
-            TopologyRecoveryEnabled = true
+            AutomaticRecoveryEnabled = false,
+            TopologyRecoveryEnabled = false
         };
 
+        using var connectionLifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        var deliveryToken = connectionLifetime.Token;
         using var connection = factory.CreateConnection("KubeJob.RabbitMq.Ingress");
         using var channel = connection.CreateModel();
-        using var connectionLifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         await using var batcher = new JobIngressMicroBatcher(
             _ingress,
             _options.SubmissionBatchSize,
@@ -106,10 +108,29 @@ public sealed class RabbitMqJobIngressService : BackgroundService
             arguments: null);
         channel.BasicQos(0, _options.PrefetchCount, global: false);
 
+        var disconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void SignalDisconnected()
+        {
+            if (disconnected.TrySetResult())
+            {
+                connectionLifetime.Cancel();
+            }
+        }
+
+        connection.ConnectionShutdown += (_, _) => SignalDisconnected();
+        connection.CallbackException += (_, _) => SignalDisconnected();
+        channel.ModelShutdown += (_, _) => SignalDisconnected();
+        channel.CallbackException += (_, _) => SignalDisconnected();
+
         var consumer = new AsyncEventingBasicConsumer(channel);
+        consumer.ConsumerCancelled += (_, _) =>
+        {
+            SignalDisconnected();
+            return Task.CompletedTask;
+        };
         consumer.Received += async (_, delivery) =>
         {
-            await ProcessDeliveryAsync(channel, batcher, delivery, connectionLifetime.Token);
+            await ProcessDeliveryAsync(channel, batcher, delivery, deliveryToken);
         };
         channel.BasicConsume(
             queue: _options.QueueName,
@@ -122,13 +143,6 @@ public sealed class RabbitMqJobIngressService : BackgroundService
             _options.QueueName,
             _options.Source);
 
-        var disconnected = new TaskCompletionSource(
-            TaskCreationOptions.RunContinuationsAsynchronously);
-        connection.ConnectionShutdown += (_, _) =>
-        {
-            connectionLifetime.Cancel();
-            disconnected.TrySetResult();
-        };
         await Task.WhenAny(
             disconnected.Task,
             Task.Delay(Timeout.InfiniteTimeSpan, stoppingToken));
@@ -207,7 +221,14 @@ public sealed class RabbitMqJobIngressService : BackgroundService
         }
         catch (Exception exception)
         {
-            Nack(channel, delivery.DeliveryTag);
+            if (!stoppingToken.IsCancellationRequested)
+            {
+                await Task.Delay(_options.ReconnectDelay, stoppingToken);
+                if (channel.IsOpen)
+                {
+                    Nack(channel, delivery.DeliveryTag);
+                }
+            }
             _logger.LogError(
                 exception,
                 "Transient failure processing RabbitMQ KubeJob ingress message {DeliveryTag}; requeued",

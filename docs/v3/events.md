@@ -101,9 +101,9 @@ in [Transport adapters](transport.md#kafka) for the exact delays.
 
 ## Delivery semantics
 
-Event delivery is at-least-once. Before a handler runs, KubeJob checks the
-PostgreSQL Inbox by `(EventId, capability)`; after a successful handler it
-writes that key, then acknowledges the broker delivery. If a process loses its
+Event delivery is at-least-once. Before a handler runs, the PostgreSQL Inbox
+reserves the `(EventId, capability)` key in a transaction; after a successful
+handler it commits the transaction, then acknowledges the broker delivery. If a process loses its
 broker connection after the Inbox write but before acknowledgement, the
 redelivery is acknowledged without calling the handler again.
 
@@ -111,3 +111,27 @@ There remains an unavoidable boundary if a process dies after an external side
 effect but before the Inbox write. When that effect must be once-only, put the
 effect and Inbox write in the same application database transaction, or make
 the external operation idempotent using `EventId` plus a business identifier.
+
+
+### Transactional processing (PostgreSQL)
+
+The built-in Inbox reserves the unique `(EventId, capability)` key in a transaction
+before invoking a handler, and commits it only on success. Concurrent delivery of
+the same key is serialized. For atomic PostgreSQL business writes, the handler
+must explicitly use `PostgreSqlEventInboxStore.CurrentTransaction` and its connection
+for all related SQL. Do not commit/dispose the transaction yourself, use another
+connection, or retain it after returning. Failed/canceled/timed-out execution rolls
+back the transaction. The optional BrokerNative job Inbox uses the same approach
+for `(queue, MessageId)` when PostgreSQL is registered. The execution context also
+exposes the application's `IdempotencyKey`.
+
+This is not a distributed transaction: HTTP calls, writes to other databases, and
+other externally visible effects remain application-idempotency responsibilities.
+Transactions last the duration of opted-in handler execution; keep them short and
+size the database pool accordingly. Custom Inbox implementations must override
+`ExecuteOnceAsync` to provide comparable atomicity; the compatibility default is
+only a non-atomic check/mark sequence.
+
+PostgreSQL also enforces a configurable `InboxIdleTransactionTimeout` (default
+10 minutes) to release a transaction left idle by an uncooperative handler.
+This is not an execution-time limit and does not terminate arbitrary user code.

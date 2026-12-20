@@ -12,6 +12,9 @@ public sealed class JobExecutionContext
 
     public required string AttemptId { get; init; }
 
+    /// <summary>Stable application idempotency key, when provided by the delivery.</summary>
+    public string? IdempotencyKey { get; init; }
+
     public required int AttemptNumber { get; init; }
 
     /// <summary>Lease token assigned to this managed attempt, when applicable.</summary>

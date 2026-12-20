@@ -127,6 +127,96 @@ public sealed class PostgreSqlRuntimeIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task V15_completion_intent_is_reserved_before_recovery_runs()
+    {
+        if (!Enabled) return;
+        var store = _store!;
+        var run = (await store.SubmitAsync(NewSubmission(), CancellationToken.None)).Run;
+        var worker = await RegisterAsync(store, "migration-worker", "migration-session");
+        var claim = (await store.ClaimAsync(
+            Claim(worker), TimeSpan.FromMinutes(1), 1, CancellationToken.None)).Single();
+        var request = Completion(worker, claim, JobAttemptOutcome.Succeeded);
+        (await store.PersistAsync(request, CancellationToken.None)).Should().BeTrue();
+
+        // Model an older writer that persisted before the lease expired but did not reserve the attempt.
+        await using (var connection = await _dataSource!.OpenConnectionAsync())
+        {
+            await using var command = connection.CreateCommand();
+            command.CommandText = @"
+                UPDATE Kj2_CompletionIntents
+                SET CreatedAt = clock_timestamp() - INTERVAL '2 minutes'
+                WHERE AttemptId = @id;
+                UPDATE Kj2_JobAttempts attempt
+                SET Phase = 0, LeaseExpiresAt = intent.CreatedAt + INTERVAL '1 minute'
+                FROM Kj2_CompletionIntents intent
+                WHERE attempt.Id = @id AND intent.AttemptId = attempt.Id;
+                DROP INDEX IF EXISTS IX_Kj2_CompletionIntents_Retry;
+                ALTER TABLE Kj2_CompletionIntents DROP COLUMN NextRetryAt, DROP COLUMN RecoveryFailures;
+                DROP TABLE IF EXISTS Kj2_CompletionReceipts;
+                DELETE FROM Kj2_SchemaMigrations WHERE Version >= 16;
+                INSERT INTO Kj2_SchemaMigrations (Version, AppliedAt)
+                    VALUES (15, CURRENT_TIMESTAMP) ON CONFLICT DO NOTHING;";
+            command.Parameters.AddWithValue("id", claim.AttemptId);
+            await command.ExecuteNonQueryAsync();
+        }
+
+        new DbInitializer(_testConnectionString!).Initialize();
+        (await store.RequeueExpiredLeasesAsync(
+            DateTimeOffset.UtcNow, TestRetryPolicy, 10, CancellationToken.None)).Should().Be(0);
+        (await store.FinalizeAsync(request, TestRetryPolicy, CancellationToken.None)).Accepted.Should().BeTrue();
+        (await store.GetRunAsync(run.Id, CancellationToken.None))!.Phase.Should().Be(JobPhase.Succeeded);
+    }
+
+    [Fact]
+    public async Task Concurrent_registration_allocates_distinct_epochs_and_one_active_session()
+    {
+        if (!Enabled) return;
+        var store = _store!;
+        var sessions = await Task.WhenAll(Enumerable.Range(0, 8).Select(i =>
+            RegisterAsync(store, "same-worker", $"session-{i}").AsTask()));
+
+        sessions.Select(s => s.Epoch).Distinct().Should().HaveCount(8);
+        await using var connection = await _dataSource!.OpenConnectionAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = @"SELECT COUNT(*) FROM Kj2_WorkerSessions
+            WHERE WorkerId = 'same-worker' AND State IN (0, 1);";
+        Convert.ToInt32(await command.ExecuteScalarAsync()).Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Event_inbox_commits_business_writes_and_deduplicates_concurrent_delivery()
+    {
+        if (!Enabled) return;
+        var inbox = new PostgreSqlEventInboxStore(_dataSource!);
+        await using (var connection = await _dataSource!.OpenConnectionAsync())
+        {
+            await using var create = connection.CreateCommand();
+            create.CommandText = "CREATE TABLE TestInboxBusiness (Id integer NOT NULL)";
+            await create.ExecuteNonQueryAsync();
+        }
+
+        async ValueTask<string> WriteAsync(CancellationToken token)
+        {
+            var transaction = PostgreSqlEventInboxStore.CurrentTransaction!;
+            await using var insert = new NpgsqlCommand("INSERT INTO TestInboxBusiness VALUES (1)", transaction.Connection, transaction);
+            await insert.ExecuteNonQueryAsync(token);
+            return "ok";
+        }
+
+        (await inbox.ExecuteOnceAsync("transactional-event", "data", WriteAsync, _ => false)).Should().Be("ok");
+        (await inbox.IsProcessedAsync("transactional-event", "data")).Should().BeFalse();
+
+        var results = await Task.WhenAll(Enumerable.Range(0, 4).Select(_ =>
+            inbox.ExecuteOnceAsync("transactional-event", "data", WriteAsync, _ => true).AsTask()));
+        results.Count(x => x is not null).Should().Be(1);
+        (await inbox.IsProcessedAsync("transactional-event", "data")).Should().BeTrue();
+        await using var verification = await _dataSource!.OpenConnectionAsync();
+        await using var count = verification.CreateCommand();
+        count.CommandText = "SELECT COUNT(*) FROM TestInboxBusiness";
+        Convert.ToInt32(await count.ExecuteScalarAsync()).Should().Be(1);
+    }
+
+    [Fact]
     public async Task Event_inbox_is_durable_per_capability()
     {
         if (!Enabled) return;
@@ -990,6 +1080,56 @@ public sealed class PostgreSqlRuntimeIntegrationTests : IAsyncLifetime
 
     #endif
     [Fact]
+    public async Task Broker_schedule_occurrence_is_committed_only_by_current_claim()
+    {
+        if (!Enabled) return;
+        var store = _store!;
+        var due = DateTimeOffset.UtcNow.AddMinutes(-1);
+        await store.UpsertAsync(NewSchedule(due), CancellationToken.None);
+        var claim = (await store.ClaimDueAsync(DateTimeOffset.UtcNow,
+            TimeSpan.FromSeconds(30), 1, CancellationToken.None)).Single();
+        var occurrence = ScheduleReconcilerService.CreateOccurrenceId(claim.Schedule.Id, claim.Schedule.NextFireAt);
+        var command = new CommitScheduleFireCommand(claim.Schedule.Id, claim.ClaimToken,
+            claim.ExpectedVersion, claim.Schedule.NextFireAt, due.AddMinutes(5), false, occurrence, occurrence)
+        {
+            BrokerPublication = new ScheduledBrokerJob("test", new BrokerNativeJobMessage
+            {
+                MessageId = occurrence, JobKey = claim.Schedule.JobKey, Queue = claim.Schedule.Queue,
+                PayloadJson = "{}", EnqueuedAt = DateTimeOffset.UtcNow, Attempt = 1,
+                MaxAttempts = 1, TimeoutSeconds = 30
+            })
+        };
+        await store.CommitFireAsync(command with { ClaimToken = "stale" }, CancellationToken.None);
+        (await store.ClaimPendingAsync(DateTimeOffset.UtcNow, TimeSpan.FromSeconds(30), 10, CancellationToken.None))
+            .Should().BeEmpty();
+        await store.CommitFireAsync(command, CancellationToken.None);
+        await store.CommitFireAsync(command, CancellationToken.None);
+        (await store.GetRunAsync(occurrence, CancellationToken.None)).Should().BeNull();
+        (await store.GetAsync(claim.Schedule.Id, CancellationToken.None))!.LastFireAt!.Value
+            .Should().BeCloseTo(claim.Schedule.NextFireAt, TimeSpan.FromMicroseconds(1));
+        var rows = await store.ClaimPendingAsync(DateTimeOffset.UtcNow, TimeSpan.FromSeconds(30), 10, CancellationToken.None);
+        rows.Should().ContainSingle().Which.EventType.Should().Be(OutboxEventTypes.ScheduledBrokerJob);
+    }
+
+    [Fact]
+    public async Task Completed_intent_replays_exact_receipt_after_finalization()
+    {
+        if (!Enabled) return;
+        var store = _store!;
+        var run = (await store.SubmitAsync(NewSubmission(), CancellationToken.None)).Run;
+        var worker = await RegisterAsync(store, "receipt-worker", "receipt-session");
+        var claim = (await store.ClaimAsync(Claim(worker), TimeSpan.FromMinutes(1), 1, CancellationToken.None)).Single();
+        var request = Completion(worker, claim, JobAttemptOutcome.Succeeded);
+        (await store.PersistAsync(request, CancellationToken.None)).Should().BeTrue();
+        var original = await store.FinalizeAsync(request, TestRetryPolicy, CancellationToken.None);
+        original.Accepted.Should().BeTrue();
+        (await store.PersistAsync(request, CancellationToken.None)).Should().BeTrue();
+        (await store.FinalizeAsync(request, TestRetryPolicy, CancellationToken.None)).Should().Be(original);
+        (await store.PersistAsync(request with { Outcome = JobAttemptOutcome.TimedOut }, CancellationToken.None)).Should().BeFalse();
+        (await store.GetRunAsync(run.Id, CancellationToken.None))!.Phase.Should().Be(JobPhase.Succeeded);
+    }
+
+    [Fact]
     public async Task Schedule_fire_advances_cursor_and_writes_run_and_outbox_atomically()
     {
         if (!Enabled) return;
@@ -1028,6 +1168,33 @@ public sealed class PostgreSqlRuntimeIntegrationTests : IAsyncLifetime
         schedule.LastFireAt.Should().NotBeNull();
         schedule.LastFireAt!.Value.Should().BeCloseTo(due, TimeSpan.FromMicroseconds(1));
         outbox.Should().Contain(message => message.PayloadJson.Contains(run!.Id));
+    }
+
+    [Fact]
+    public async Task Outbox_publication_renews_claim_without_holding_database_transaction()
+    {
+        if (!Enabled) return;
+        var store = _store!;
+        var run = (await store.SubmitAsync(NewSubmission(deliveryTarget: ManagedTarget()), CancellationToken.None)).Run;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var dispatch = store.DispatchOnceAsync(TimeSpan.FromMilliseconds(600), TimeSpan.FromSeconds(1), 1,
+            async (_, token) =>
+            {
+                started.TrySetResult();
+                // Business requests can progress while the broker confirms.
+                (await store.GetRunAsync(run.Id, token)).Should().NotBeNull();
+                await release.Task.WaitAsync(token);
+            }, CancellationToken.None).AsTask();
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.Delay(1200);
+            (await store.ClaimPendingAsync(DateTimeOffset.UtcNow, TimeSpan.FromSeconds(5), 10,
+                CancellationToken.None)).Should().BeEmpty("the active publisher renewed its claim");
+        }
+        finally { release.TrySetResult(); }
+        (await dispatch.WaitAsync(TimeSpan.FromSeconds(5))).DispatchedIds.Should().ContainSingle();
     }
 
     [Fact]

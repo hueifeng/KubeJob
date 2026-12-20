@@ -368,7 +368,7 @@ public sealed partial class PostgreSqlJobRuntimeStore
             run.TimeoutSeconds,
             run.OrderingMode,
             run.AvailableAt,
-            fenceVersion);
+            fenceVersion) { IdempotencyKey = run.IdempotencyKey };
     }
 
     private static async ValueTask<List<ClaimedJob>> ClaimBatchAsync(
@@ -486,7 +486,7 @@ public sealed partial class PostgreSqlJobRuntimeStore
                 item.Run.TimeoutSeconds,
                 item.Run.OrderingMode,
                 item.Run.AvailableAt,
-                item.FenceVersion));
+                item.FenceVersion) { IdempotencyKey = item.Run.IdempotencyKey });
         }
 
         return claimed;

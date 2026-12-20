@@ -49,6 +49,8 @@ public sealed record BrokerNativeEventMessage
         }
 
         ArgumentException.ThrowIfNullOrWhiteSpace(EventId);
+        if (EventId.Length > 64)
+            throw new InvalidOperationException("EventId must not exceed 64 characters.");
         ArgumentException.ThrowIfNullOrWhiteSpace(Topic);
         ArgumentException.ThrowIfNullOrWhiteSpace(RoutingKey);
         ArgumentNullException.ThrowIfNull(PayloadJson);

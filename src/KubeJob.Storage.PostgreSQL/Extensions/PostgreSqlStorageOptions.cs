@@ -15,6 +15,9 @@ public sealed class PostgreSqlStorageOptions
 
     public int MaximumConcurrentOperations { get; set; } = 96;
 
+    /// <summary>Server-side ceiling for an idle transactional Inbox handler.</summary>
+    public TimeSpan InboxIdleTransactionTimeout { get; set; } = TimeSpan.FromMinutes(10);
+
     /// <summary>
     /// Optional cap used only to warn (not fail) if the sum of both pools
     /// would exceed the PostgreSQL server's actual max_connections. Left
@@ -42,6 +45,9 @@ public sealed class PostgreSqlStorageOptions
             throw new InvalidOperationException(
                 "PostgreSQL MaximumConcurrentOperations must be between 1 and 10000.");
         }
+
+        if (InboxIdleTransactionTimeout < TimeSpan.FromSeconds(1) || InboxIdleTransactionTimeout > TimeSpan.FromDays(1))
+            throw new InvalidOperationException("InboxIdleTransactionTimeout must be between 1 second and 1 day.");
 
         if (AssumedServerMaxConnections is < 1)
         {

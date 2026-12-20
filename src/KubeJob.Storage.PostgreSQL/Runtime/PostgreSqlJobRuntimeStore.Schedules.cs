@@ -315,6 +315,9 @@ public sealed partial class PostgreSqlJobRuntimeStore
             return null;
         }
 
+        if (command.CreateRun && command.BrokerPublication is not null)
+            throw new InvalidOperationException("A schedule occurrence cannot have two execution authorities.");
+
         var createRun = command.CreateRun;
         if (createRun && schedule.ConcurrencyPolicy == ScheduleConcurrencyPolicy.SkipIfRunning)
         {
@@ -439,6 +442,14 @@ public sealed partial class PostgreSqlJobRuntimeStore
             }
         }
 
+        if (command.BrokerPublication is { } publication)
+        {
+            await AddOutboxAsync(connection, transaction, schedule.Queue,
+                OutboxEventTypes.ScheduledBrokerJob,
+                JsonSerializer.Serialize(publication, SerializerOptions),
+                databaseNow, cancellationToken);
+        }
+
         await connection.ExecuteAsync(new CommandDefinition(@"
             UPDATE Kj2_JobSchedules
             SET NextFireAt = @NextFireAt,
@@ -456,7 +467,7 @@ public sealed partial class PostgreSqlJobRuntimeStore
                 command.ClaimToken,
                 command.ExpectedVersion,
                 NextFireAt = command.NextFireAt.ToUniversalTime(),
-                CreatedRun = run is not null,
+                CreatedRun = run is not null || command.BrokerPublication is not null,
                 ScheduledFor = command.ScheduledFor.ToUniversalTime(),
                 Now = databaseNow
             },

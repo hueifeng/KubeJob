@@ -356,6 +356,11 @@ public sealed class WorkerRuntimeService : BackgroundService
                     WorkerExecutionResult execution;
                     try
                     {
+                        if (owned.CancellationSource.IsCancellationRequested)
+                        {
+                            continue;
+                        }
+
                         execution = await _executionEngine.ExecuteAsync(
                             new WorkerExecutionRequest(
                                 job.RunId,
@@ -374,7 +379,7 @@ public sealed class WorkerRuntimeService : BackgroundService
                                 stoppingToken,
                                 consumerIndex,
                                 job.LeaseToken,
-                                job.FenceVersion));
+                                job.FenceVersion) { IdempotencyKey = job.IdempotencyKey });
                     }
                     catch (Exception ex)
                     {
@@ -439,10 +444,18 @@ public sealed class WorkerRuntimeService : BackgroundService
 
                     foreach (var renewal in response.Attempts)
                     {
-                        if (_owned.TryGetValue(renewal.AttemptId, out var owned)
-                            && (!renewal.Renewed || renewal.CancelRequested))
+                        if (!_owned.TryGetValue(renewal.AttemptId, out var owned))
+                        {
+                            continue;
+                        }
+
+                        if (!renewal.Renewed || renewal.CancelRequested || renewal.LeaseExpiresAt is null)
                         {
                             TryCancelOwnedAttempt(owned);
+                        }
+                        else
+                        {
+                            owned.SetLeaseDeadline(renewal.LeaseExpiresAt.Value);
                         }
                     }
                 }
@@ -708,10 +721,40 @@ public sealed class WorkerRuntimeService : BackgroundService
         {
             Job = job;
             SessionId = sessionId;
+            SetLeaseDeadline(job.LeaseExpiresAt);
         }
 
         public ClaimedJob Job { get; }
         public string SessionId { get; }
         public CancellationTokenSource CancellationSource { get; } = new();
+
+        // This timer remains active even if the renewal request hangs or the
+        // control plane is unreachable. A canceled attempt is never revived.
+        public void SetLeaseDeadline(DateTimeOffset expiresAt)
+        {
+            try
+            {
+                if (CancellationSource.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                var remaining = expiresAt - DateTimeOffset.UtcNow;
+                if (remaining <= TimeSpan.Zero)
+                {
+                    CancellationSource.Cancel();
+                    return;
+                }
+
+                // CancelAfter has a finite timer range. Fail closed for an
+                // unusually long lease; normal renewals will refresh the timer.
+                var maximum = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
+                CancellationSource.CancelAfter(remaining < maximum ? remaining : maximum);
+            }
+            catch (ObjectDisposedException)
+            {
+                // Completion raced with a successful renewal.
+            }
+        }
     }
 }

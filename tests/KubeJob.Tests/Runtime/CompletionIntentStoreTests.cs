@@ -25,6 +25,34 @@ public sealed class CompletionIntentStoreTests
         result.Accepted.Should().BeTrue();
         (await store.GetRunAsync(run.Id, CancellationToken.None))!.Phase.Should().Be(JobPhase.Succeeded);
         (await store.GetPendingAsync(10, CancellationToken.None)).Should().BeEmpty();
+        (await store.PersistAsync(request, CancellationToken.None)).Should().BeTrue();
+        (await store.FinalizeAsync(request, RetryPolicy, CancellationToken.None)).Should().Be(result);
+        (await store.PersistAsync(request with { Outcome = JobAttemptOutcome.PermanentFailure }, CancellationToken.None)).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task Deferred_completion_remains_durable_but_is_not_selected_until_due()
+    {
+        var (store, run, worker, claim) = await CreateClaimAsync(timeoutSeconds: 30);
+        var request = Completion(worker, claim, JobAttemptOutcome.Succeeded);
+
+        (await store.PersistAsync(request, CancellationToken.None)).Should().BeTrue();
+        await store.DeferAsync(request.AttemptId, TimeSpan.FromMinutes(1), CancellationToken.None);
+
+        (await store.GetPendingAsync(10, CancellationToken.None)).Should().BeEmpty();
+        (await store.FinalizeAsync(request, RetryPolicy, CancellationToken.None)).Accepted.Should().BeTrue();
+        (await store.GetRunAsync(run.Id, CancellationToken.None))!.Phase.Should().Be(JobPhase.Succeeded);
+    }
+
+    [Fact]
+    public async Task Invalid_completion_outcome_does_not_strand_an_attempt_in_completing()
+    {
+        var (store, _, worker, claim) = await CreateClaimAsync(timeoutSeconds: 30);
+        var request = Completion(worker, claim, JobAttemptOutcome.Succeeded);
+
+        (await store.PersistAsync(request with { Outcome = (JobAttemptOutcome)999 }, CancellationToken.None)).Should().BeFalse();
+        (await store.GetPendingAsync(10, CancellationToken.None)).Should().BeEmpty();
+        (await store.PersistAsync(request, CancellationToken.None)).Should().BeTrue();
     }
 
     [Fact]

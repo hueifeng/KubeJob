@@ -40,6 +40,9 @@ public sealed class KafkaBrokerNativeOptions
 
     public bool CreateTopicsOnStartup { get; set; }
 
+    /// <summary>Separate retry delays by topic. Legacy .retry is still consumed during rolling upgrades.</summary>
+    public bool UseTieredRetryTopics { get; set; } = true;
+
     public int TopicPartitions { get; set; } = 6;
 
     public short ReplicationFactor { get; set; } = 3;
@@ -105,9 +108,40 @@ public sealed class KafkaBrokerNativeOptions
     }
 
     public string GetJobTopic(string logicalQueue)
-        => ValidateName($"{JobTopicPrefix}.{LogicalQueueName.Normalize(logicalQueue, nameof(logicalQueue))}", "job topic");
+    {
+        var queue = LogicalQueueName.Normalize(logicalQueue, nameof(logicalQueue));
+        if (queue.EndsWith(".retry", StringComparison.Ordinal) || queue.EndsWith(".dlq", StringComparison.Ordinal)
+            || SupportedRetryDelays.Any(delay => queue.EndsWith(RetrySuffix(delay), StringComparison.Ordinal)))
+        {
+            throw new InvalidOperationException("Kafka job queue names cannot end in the reserved .retry or .dlq suffix.");
+        }
+
+        var topic = ValidateName($"{JobTopicPrefix}.{queue}", "job topic");
+        var jobTopics = new[] { topic, $"{topic}.dlq" }.Concat(RetryTopicFamily($"{topic}.retry"));
+        var eventTopics = new[] { EventTopic }
+            .Concat(new[] { "log", "data", "notify" }
+                .SelectMany(capability => new[] { GetEventDeadLetterTopic(capability) }.Concat(RetryTopicFamily(GetEventRetryTopic(capability)))));
+        if (jobTopics.Intersect(eventTopics, StringComparer.Ordinal).Any())
+        {
+            throw new InvalidOperationException($"Kafka job queue '{queue}' collides with the event runtime topics.");
+        }
+
+        // Validate the full family, not only the main topic.
+        foreach (var name in jobTopics)
+        {
+            ValidateName(name, "job topic");
+        }
+
+        return topic;
+    }
 
     public string GetJobRetryTopic(string logicalQueue) => $"{GetJobTopic(logicalQueue)}.retry";
+
+    public IReadOnlyList<string> GetJobRetryTopics(string logicalQueue) =>
+        RetryTopicFamily(GetJobRetryTopic(logicalQueue)).ToArray();
+
+    public string GetJobRetryTopic(string logicalQueue, TimeSpan delay) =>
+        UseTieredRetryTopics ? GetJobTopic(logicalQueue) + RetrySuffix(delay) : GetJobRetryTopic(logicalQueue);
 
     public string GetJobDeadLetterTopic(string logicalQueue) => $"{GetJobTopic(logicalQueue)}.dlq";
 
@@ -115,10 +149,29 @@ public sealed class KafkaBrokerNativeOptions
         => $"{ConsumerGroupPrefix}.{Environment}.{GetCapability(capability)}";
 
     public string GetEventRetryTopic(string capability)
-        => $"{EventTopic}.{GetCapability(capability)}.retry";
+        => ValidateName($"{EventTopic}.{GetCapability(capability)}.retry", "event retry topic");
+
+    public IReadOnlyList<string> GetEventRetryTopics(string capability) =>
+        RetryTopicFamily(GetEventRetryTopic(capability)).ToArray();
+
+    public string GetEventRetryTopic(string capability, TimeSpan delay) =>
+        UseTieredRetryTopics ? ValidateName($"{EventTopic}.{GetCapability(capability)}{RetrySuffix(delay)}", "event retry topic")
+            : GetEventRetryTopic(capability);
+
+    private IEnumerable<string> RetryTopicFamily(string legacyTopic)
+    {
+        yield return legacyTopic;
+        if (UseTieredRetryTopics)
+        {
+            foreach (var delay in SupportedRetryDelays)
+                yield return ValidateName(legacyTopic + $".{(int)delay.TotalSeconds}s", "retry topic");
+        }
+    }
+
+    private static string RetrySuffix(TimeSpan delay) => $".retry.{(int)delay.TotalSeconds}s";
 
     public string GetEventDeadLetterTopic(string capability)
-        => $"{EventTopic}.{GetCapability(capability)}.dlq";
+        => ValidateName($"{EventTopic}.{GetCapability(capability)}.dlq", "event dead-letter topic");
 
     public string GetJobConsumerGroup() => $"{ConsumerGroupPrefix}.{Environment}.jobs";
 

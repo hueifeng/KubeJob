@@ -1,3 +1,4 @@
+using System.Text.Json;
 using KubeJob.Core.Client;
 using KubeJob.Core.Runtime;
 using KubeJob.Core.Scheduling;
@@ -168,6 +169,9 @@ public sealed partial class InMemoryJobRuntimeStore
                 return ValueTask.FromResult<JobRunRecord?>(null);
             }
 
+            if (command.CreateRun && command.BrokerPublication is not null)
+                throw new InvalidOperationException("A schedule occurrence cannot have two execution authorities.");
+
             var createRun = command.CreateRun;
             if (createRun && schedule.ConcurrencyPolicy == ScheduleConcurrencyPolicy.SkipIfRunning)
             {
@@ -233,7 +237,22 @@ public sealed partial class InMemoryJobRuntimeStore
                 }
             }
 
-            schedule.LastFireAt = scheduledFor;
+            if (command.BrokerPublication is { } publication)
+            {
+                var row = new OutboxMessageRecord
+                {
+                    Id = NewId(),
+                    Queue = schedule.Queue,
+                    EventType = OutboxEventTypes.ScheduledBrokerJob,
+                    PayloadJson = JsonSerializer.Serialize(publication, new JsonSerializerOptions(JsonSerializerDefaults.Web)),
+                    AvailableAt = now,
+                    CreatedAt = now
+                };
+                _outbox.Add(row.Id, row);
+            }
+
+            if (run is not null || command.BrokerPublication is not null)
+                schedule.LastFireAt = scheduledFor;
             schedule.NextFireAt = command.NextFireAt.ToUniversalTime();
             schedule.ClaimToken = null;
             schedule.ClaimUntil = null;
