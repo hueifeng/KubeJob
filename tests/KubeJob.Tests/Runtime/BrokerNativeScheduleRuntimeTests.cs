@@ -83,6 +83,10 @@ public sealed class BrokerNativeScheduleRuntimeTests
             var occurrenceId = ScheduleReconcilerService.CreateOccurrenceId(schedule.Id, due);
             (await store.GetRunAsync(occurrenceId, CancellationToken.None)).Should().BeNull();
 
+            // Broker confirmation precedes the durable outbox acknowledgement.
+            // Wait for the latter rather than reclaiming a still-owned row with a future clock.
+            await EventuallyAsync(async () => await store.DeletePublishedOutboxAsync(
+                DateTimeOffset.UtcNow.AddMinutes(1), 10, CancellationToken.None) == 1);
             var outbox = await store.ClaimPendingAsync(
                 DateTimeOffset.UtcNow.AddMinutes(1),
                 TimeSpan.FromSeconds(5),

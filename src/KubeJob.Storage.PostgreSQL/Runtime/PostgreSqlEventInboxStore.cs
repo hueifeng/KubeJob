@@ -14,10 +14,14 @@ namespace KubeJob.Storage.PostgreSQL.Runtime;
 public sealed class PostgreSqlEventInboxStore : IEventInboxStore, IBrokerNativeJobInboxStore
 {
     private readonly NpgsqlDataSource _dataSource;
+    private readonly TimeSpan _idleTransactionTimeout;
 
-    public PostgreSqlEventInboxStore(NpgsqlDataSource dataSource)
+    public PostgreSqlEventInboxStore(NpgsqlDataSource dataSource, TimeSpan? idleTransactionTimeout = null)
     {
         _dataSource = dataSource;
+        _idleTransactionTimeout = idleTransactionTimeout ?? TimeSpan.FromMinutes(10);
+        if (_idleTransactionTimeout < TimeSpan.FromSeconds(1) || _idleTransactionTimeout > TimeSpan.FromDays(1))
+            throw new ArgumentOutOfRangeException(nameof(idleTransactionTimeout));
     }
 
     public async ValueTask<bool> IsProcessedAsync(
@@ -70,6 +74,12 @@ public sealed class PostgreSqlEventInboxStore : IEventInboxStore, IBrokerNativeJ
 
         await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        // A stalled/non-cooperative handler must not pin a database transaction
+        // indefinitely. PostgreSQL enforces this even if the process cannot cancel.
+        await connection.ExecuteAsync(new CommandDefinition(
+            "SELECT set_config('idle_in_transaction_session_timeout', @TimeoutMs, true);",
+            new { TimeoutMs = ((long)_idleTransactionTimeout.TotalMilliseconds).ToString(System.Globalization.CultureInfo.InvariantCulture) },
+            transaction, cancellationToken: cancellationToken));
         // The unique key serializes concurrent copies. The provisional inbox
         // row is invisible until the same transaction commits.
         var inserted = await connection.ExecuteAsync(new CommandDefinition(@"

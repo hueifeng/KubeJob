@@ -131,3 +131,7 @@ Transactions last the duration of opted-in handler execution; keep them short an
 size the database pool accordingly. Custom Inbox implementations must override
 `ExecuteOnceAsync` to provide comparable atomicity; the compatibility default is
 only a non-atomic check/mark sequence.
+
+PostgreSQL also enforces a configurable `InboxIdleTransactionTimeout` (default
+10 minutes) to release a transaction left idle by an uncooperative handler.
+This is not an execution-time limit and does not terminate arbitrary user code.

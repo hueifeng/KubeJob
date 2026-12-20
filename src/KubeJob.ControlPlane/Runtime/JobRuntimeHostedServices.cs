@@ -164,7 +164,8 @@ public sealed class OutboxPublisherService : BackgroundService
         var totalFailed = new List<string>(batchSize);
         var totalAbandoned = new List<string>(batchSize);
 
-        while (!cancellationToken.IsCancellationRequested)
+        // Bound result buffers even when producers continuously refill the outbox.
+        for (var iteration = 0; iteration < 32 && !cancellationToken.IsCancellationRequested; iteration++)
         {
             OutboxDispatchBatch batch;
             try

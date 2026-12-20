@@ -71,7 +71,7 @@ public static class KubeJobPostgresExtensions
         services.AddSingleton<IJobRuntimeDashboardStore>(sp => sp.GetRequiredService<PostgreSqlJobRuntimeStore>());
         services.AddSingleton<IJobRuntimeMaintenanceStore>(sp => sp.GetRequiredService<PostgreSqlJobRuntimeStore>());
         services.AddSingleton(sp => new PostgreSqlEventInboxStore(
-            sp.GetRequiredKeyedService<NpgsqlDataSource>(PostgreSqlDataSourceKind.Business)));
+            sp.GetRequiredKeyedService<NpgsqlDataSource>(PostgreSqlDataSourceKind.Business), storageOptions.InboxIdleTransactionTimeout));
         services.Replace(ServiceDescriptor.Singleton<IEventInboxStore>(sp => sp.GetRequiredService<PostgreSqlEventInboxStore>()));
         services.TryAddSingleton<IBrokerNativeJobInboxStore>(sp => sp.GetRequiredService<PostgreSqlEventInboxStore>());
         return services;
