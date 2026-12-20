@@ -143,7 +143,9 @@ public sealed class PostgreSqlRuntimeIntegrationTests : IAsyncLifetime
         {
             await using var command = connection.CreateCommand();
             command.CommandText = @"
-                UPDATE Kj2_JobAttempts SET Phase = 0 WHERE Id = @id;
+                UPDATE Kj2_JobAttempts
+                SET Phase = 0, LeaseExpiresAt = clock_timestamp() - INTERVAL '1 second'
+                WHERE Id = @id;
                 DROP INDEX IF EXISTS IX_Kj2_CompletionIntents_Retry;
                 ALTER TABLE Kj2_CompletionIntents DROP COLUMN NextRetryAt, DROP COLUMN RecoveryFailures;
                 DROP TABLE IF EXISTS Kj2_CompletionReceipts;
@@ -156,7 +158,7 @@ public sealed class PostgreSqlRuntimeIntegrationTests : IAsyncLifetime
 
         new DbInitializer(_testConnectionString!).Initialize();
         (await store.RequeueExpiredLeasesAsync(
-            DateTimeOffset.UtcNow.AddMinutes(2), TestRetryPolicy, 10, CancellationToken.None)).Should().Be(0);
+            DateTimeOffset.UtcNow, TestRetryPolicy, 10, CancellationToken.None)).Should().Be(0);
         (await store.FinalizeAsync(request, TestRetryPolicy, CancellationToken.None)).Accepted.Should().BeTrue();
         (await store.GetRunAsync(run.Id, CancellationToken.None))!.Phase.Should().Be(JobPhase.Succeeded);
     }

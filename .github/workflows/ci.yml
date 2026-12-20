@@ -140,6 +140,9 @@ jobs:
         dotnet test KubeJob.sln --no-build --verbosity normal --configuration Release 2>&1 \
           | tee artifacts/ci/test.log
 
+    - name: Validate PostgreSQL upgrade from V15
+      run: bash eng/validate-postgres-upgrade.sh
+
     - name: Upload test log
       if: always()
       uses: actions/upload-artifact@v4
