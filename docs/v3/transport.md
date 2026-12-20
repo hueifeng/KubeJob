@@ -105,9 +105,9 @@ published. If a partition is revoked or lost, its in-flight work is canceled
 and cannot commit an offset through the old consumer loop. Cancellation is
 cooperative; external side effects still require business idempotency.
 Kafka event consumers additionally use the PostgreSQL Event Inbox
-by `(EventId, capability)` before acknowledging a successful handler. Inbox checks and external business
-writes are separate operations; the inbox cannot guarantee atomic business
-side effects. Configure
+by `(EventId, capability)` before acknowledging a successful handler. The built-in
+Inbox can include same-database business writes in its explicit transaction;
+external side effects still require application idempotency. Configure
 `AddKubeJobServer(options => options.UsePostgreSql(connectionString))` for any
 Event consumer; an unconfigured durable Inbox fails the consumer at startup.
 

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using KubeJob.Core.Events;
+using KubeJob.Core.Runtime;
 using KubeJob.Worker.Options;
 using KubeJob.Worker.Runtime;
 using Microsoft.Extensions.Hosting;

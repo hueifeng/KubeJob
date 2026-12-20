@@ -150,3 +150,10 @@ outbox row (without a managed Run). The publisher retries the same occurrence ID
 The cursor's LastFireAt means committed for delivery, not confirmed by a broker or
 executed. Stop all older control planes before migrating to v17: older publishers
 cannot process this new outbox event type. Publication remains at-least-once.
+
+The execution context exposes the submitted `IdempotencyKey` for managed and
+broker-native jobs. Use a stable business identifier for external idempotency;
+`FenceVersion` is monotonic within a managed Run, not across unrelated Runs.
+An external store must atomically reject stale fences for the same Run and
+check cancellation before starting new work. No framework can roll back an
+already committed external effect merely by canceling a .NET token.

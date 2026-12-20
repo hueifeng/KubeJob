@@ -379,7 +379,7 @@ public sealed class WorkerRuntimeService : BackgroundService
                                 stoppingToken,
                                 consumerIndex,
                                 job.LeaseToken,
-                                job.FenceVersion));
+                                job.FenceVersion) { IdempotencyKey = job.IdempotencyKey });
                     }
                     catch (Exception ex)
                     {

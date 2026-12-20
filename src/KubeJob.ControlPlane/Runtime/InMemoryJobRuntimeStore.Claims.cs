@@ -234,7 +234,7 @@ public sealed partial class InMemoryJobRuntimeStore
                     run.TimeoutSeconds,
                     run.OrderingMode,
                     run.AvailableAt,
-                    fenceVersion));
+                    fenceVersion) { IdempotencyKey = run.IdempotencyKey });
             }
 
             session.AvailableSlots = Math.Max(0, serverAvailable - claimed.Count);

@@ -50,8 +50,9 @@ public sealed record RetryPolicy(
             BackoffStrategy.Linear => TimeSpanFromSeconds(
                 BaseDelay.TotalSeconds * attemptCount),
             BackoffStrategy.ExponentialWithJitter => AddFullJitter(
-                TimeSpanFromSeconds(
-                    BaseDelay.TotalSeconds * Math.Pow(Multiplier, Math.Max(0, attemptCount - 1))),
+                TimeSpanFromSeconds(Math.Min(
+                    Math.Min(MaxDelay.TotalSeconds, MaximumSupportedDelay.TotalSeconds),
+                    BaseDelay.TotalSeconds * Math.Pow(Multiplier, Math.Max(0, attemptCount - 1)))),
                 random),
             _ => throw new ArgumentOutOfRangeException(nameof(Strategy), Strategy, null)
         };

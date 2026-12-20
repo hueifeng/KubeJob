@@ -101,9 +101,9 @@ in [Transport adapters](transport.md#kafka) for the exact delays.
 
 ## Delivery semantics
 
-Event delivery is at-least-once. Before a handler runs, KubeJob checks the
-PostgreSQL Inbox by `(EventId, capability)`; after a successful handler it
-writes that key, then acknowledges the broker delivery. If a process loses its
+Event delivery is at-least-once. Before a handler runs, the PostgreSQL Inbox
+reserves the `(EventId, capability)` key in a transaction; after a successful
+handler it commits the transaction, then acknowledges the broker delivery. If a process loses its
 broker connection after the Inbox write but before acknowledgement, the
 redelivery is acknowledged without calling the handler again.
 
