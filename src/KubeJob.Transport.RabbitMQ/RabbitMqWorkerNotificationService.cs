@@ -36,6 +36,7 @@ public sealed class RabbitMqWorkerNotificationService : BackgroundService
             try
             {
                 await ConsumeUntilStoppedAsync(stoppingToken);
+                await Task.Delay(_rabbitMq.ReconnectDelay, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -55,8 +56,8 @@ public sealed class RabbitMqWorkerNotificationService : BackgroundService
         {
             Uri = new Uri(_rabbitMq.ConnectionString, UriKind.Absolute),
             DispatchConsumersAsync = true,
-            AutomaticRecoveryEnabled = true,
-            TopologyRecoveryEnabled = true
+            AutomaticRecoveryEnabled = false,
+            TopologyRecoveryEnabled = false
         };
 
         using var connection = factory.CreateConnection($"KubeJob.Worker.{_worker.WorkerId}");
@@ -72,6 +73,11 @@ public sealed class RabbitMqWorkerNotificationService : BackgroundService
             prefetchSize: 0,
             prefetchCount: 1,
             global: false);
+
+        var disconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        connection.ConnectionShutdown += (_, _) => disconnected.TrySetResult();
+        connection.CallbackException += (_, _) => disconnected.TrySetResult();
+        channel.ModelShutdown += (_, _) => disconnected.TrySetResult();
 
         var channelGate = new object();
         foreach (var logicalQueue in _worker.Queues)
@@ -90,6 +96,11 @@ public sealed class RabbitMqWorkerNotificationService : BackgroundService
                 arguments: null);
 
             var consumer = new AsyncEventingBasicConsumer(channel);
+            consumer.ConsumerCancelled += (_, _) =>
+            {
+                disconnected.TrySetResult();
+                return Task.CompletedTask;
+            };
             consumer.Received += (_, delivery) =>
             {
                 _claimTrigger.Pulse();
@@ -112,6 +123,6 @@ public sealed class RabbitMqWorkerNotificationService : BackgroundService
             _rabbitMq.ConsumerGroup,
             string.Join(",", _worker.Queues));
 
-        await Task.Delay(Timeout.InfiniteTimeSpan, stoppingToken);
+        await disconnected.Task.WaitAsync(stoppingToken);
     }
 }

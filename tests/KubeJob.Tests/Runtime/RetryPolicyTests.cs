@@ -85,6 +85,15 @@ public sealed class RetryPolicyTests
         act.Should().Throw<InvalidOperationException>();
     }
 
+    [Fact]
+    public void Validate_rejects_unknown_strategy_and_nonfinite_parameters()
+    {
+        var valid = new RetryPolicy(BackoffStrategy.Exponential, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5));
+        (valid with { Strategy = (BackoffStrategy)999 }).Invoking(x => x.Validate()).Should().Throw<InvalidOperationException>();
+        (valid with { Multiplier = double.NaN }).Invoking(x => x.Validate()).Should().Throw<InvalidOperationException>();
+        (valid with { JitterRatio = double.PositiveInfinity }).Invoking(x => x.Validate()).Should().Throw<InvalidOperationException>();
+    }
+
     public static IEnumerable<object[]> InvalidPolicies()
     {
         yield return new object[]

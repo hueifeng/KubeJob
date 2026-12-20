@@ -68,6 +68,7 @@ public sealed class RabbitMqBrokerNativeEventConsumerService : BackgroundService
             try
             {
                 await ConsumeUntilDisconnectedAsync(stoppingToken);
+                await Task.Delay(_options.ReconnectDelay, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -93,14 +94,17 @@ public sealed class RabbitMqBrokerNativeEventConsumerService : BackgroundService
             ConsumerDispatchConcurrency = _options.ConsumerDispatchConcurrency == 0
                 ? checked((ushort)Math.Min(ushort.MaxValue, Math.Max(1, _worker.MaxConcurrentJobs)))
                 : _options.ConsumerDispatchConcurrency,
-            AutomaticRecoveryEnabled = true,
-            TopologyRecoveryEnabled = true
+            // The outer service loop owns recovery; avoid two competing
+            // connection/channel recovery mechanisms.
+            AutomaticRecoveryEnabled = false,
+            TopologyRecoveryEnabled = false
         };
 
+        using var connectionLifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        var deliveryToken = connectionLifetime.Token;
         using var connection = factory.CreateConnection($"KubeJob.Events.{_worker.WorkerId}");
         using var consumeChannel = connection.CreateModel();
         using var publishChannel = connection.CreateModel();
-        using var connectionLifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
 
         consumeChannel.BasicQos(0, _options.PrefetchCount, global: false);
         publishChannel.ConfirmSelect();
@@ -111,9 +115,18 @@ public sealed class RabbitMqBrokerNativeEventConsumerService : BackgroundService
 
         void SignalDisconnected()
         {
-            connectionLifetime.Cancel();
-            disconnected.TrySetResult();
+            if (disconnected.TrySetResult())
+            {
+                connectionLifetime.Cancel();
+            }
         }
+
+        connection.ConnectionShutdown += (_, _) => SignalDisconnected();
+        connection.CallbackException += (_, _) => SignalDisconnected();
+        consumeChannel.ModelShutdown += (_, _) => SignalDisconnected();
+        publishChannel.ModelShutdown += (_, _) => SignalDisconnected();
+        publishChannel.CallbackException += (_, _) => SignalDisconnected();
+        consumeChannel.CallbackException += (_, _) => SignalDisconnected();
 
         foreach (var group in _groups)
         {
@@ -137,17 +150,14 @@ public sealed class RabbitMqBrokerNativeEventConsumerService : BackgroundService
                 consumeChannelGate,
                 publishChannel,
                 publishChannelGate,
-                connectionLifetime.Token);
+                SignalDisconnected,
+                deliveryToken);
 
             consumeChannel.BasicConsume(
                 queue,
                 autoAck: false,
                 consumer);
         }
-
-        connection.ConnectionShutdown += (_, _) => SignalDisconnected();
-        connection.CallbackException += (_, _) => SignalDisconnected();
-        consumeChannel.ModelShutdown += (_, _) => SignalDisconnected();
 
         _logger.LogInformation(
             "RabbitMQ Event consumer active for worker {WorkerId}; subscriptions {Subscriptions}; concurrency {Concurrency}",
@@ -170,6 +180,7 @@ public sealed class RabbitMqBrokerNativeEventConsumerService : BackgroundService
         object consumeChannelGate,
         IModel publishChannel,
         object publishChannelGate,
+        Action signalDisconnected,
         CancellationToken stoppingToken)
     {
         try
@@ -249,14 +260,24 @@ public sealed class RabbitMqBrokerNativeEventConsumerService : BackgroundService
                     break;
 
                 case BrokerNativeMessageDisposition.Retry when result.RetryMessage is not null:
-                    PublishRetryThenAck(
-                        group,
-                        delivery,
-                        result.RetryMessage,
-                        consumeChannel,
-                        consumeChannelGate,
-                        publishChannel,
-                        publishChannelGate);
+                    try
+                    {
+                        PublishRetryThenAck(
+                            group,
+                            delivery,
+                            result.RetryMessage,
+                            consumeChannel,
+                            consumeChannelGate,
+                            publishChannel,
+                            publishChannelGate);
+                    }
+                    catch
+                    {
+                        // The publish result may be ambiguous. Retire this
+                        // channel generation before any further retry publish.
+                        signalDisconnected();
+                        throw;
+                    }
                     break;
 
                 default:
@@ -273,7 +294,13 @@ public sealed class RabbitMqBrokerNativeEventConsumerService : BackgroundService
         }
         catch (Exception exception)
         {
-            Nack(consumeChannel, consumeChannelGate, delivery.DeliveryTag);
+            if (!stoppingToken.IsCancellationRequested)
+            {
+                // Back off even for database/handler-infrastructure failures;
+                // immediate requeue can continuously redeliver the same message.
+                await Task.Delay(_options.ReconnectDelay, stoppingToken);
+                Nack(consumeChannel, consumeChannelGate, delivery.DeliveryTag);
+            }
             _logger.LogError(
                 exception,
                 "Transient RabbitMQ Event transport failure for delivery {DeliveryTag}; requeued",

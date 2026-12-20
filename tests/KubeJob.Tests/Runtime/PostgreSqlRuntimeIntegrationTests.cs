@@ -127,6 +127,56 @@ public sealed class PostgreSqlRuntimeIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task V15_completion_intent_is_reserved_before_recovery_runs()
+    {
+        if (!Enabled) return;
+        var store = _store!;
+        var run = (await store.SubmitAsync(NewSubmission(), CancellationToken.None)).Run;
+        var worker = await RegisterAsync(store, "migration-worker", "migration-session");
+        var claim = (await store.ClaimAsync(
+            Claim(worker), TimeSpan.FromMinutes(1), 1, CancellationToken.None)).Single();
+        var request = Completion(worker, claim, JobAttemptOutcome.Succeeded);
+        (await store.PersistAsync(request, CancellationToken.None)).Should().BeTrue();
+
+        // Reproduce the v15 persisted-but-not-reserved completion window.
+        await using (var connection = await _dataSource!.OpenConnectionAsync())
+        {
+            await using var command = connection.CreateCommand();
+            command.CommandText = @"
+                UPDATE Kj2_JobAttempts SET Phase = 0 WHERE Id = @id;
+                DROP INDEX IF EXISTS IX_Kj2_CompletionIntents_Retry;
+                ALTER TABLE Kj2_CompletionIntents DROP COLUMN NextRetryAt, DROP COLUMN RecoveryFailures;
+                DELETE FROM Kj2_SchemaMigrations WHERE Version = 16;
+                INSERT INTO Kj2_SchemaMigrations (Version, AppliedAt)
+                    VALUES (15, CURRENT_TIMESTAMP) ON CONFLICT DO NOTHING;";
+            command.Parameters.AddWithValue("id", claim.AttemptId);
+            await command.ExecuteNonQueryAsync();
+        }
+
+        new DbInitializer(_testConnectionString!).Initialize();
+        (await store.RequeueExpiredLeasesAsync(
+            DateTimeOffset.UtcNow.AddMinutes(2), TestRetryPolicy, 10, CancellationToken.None)).Should().Be(0);
+        (await store.FinalizeAsync(request, TestRetryPolicy, CancellationToken.None)).Accepted.Should().BeTrue();
+        (await store.GetRunAsync(run.Id, CancellationToken.None))!.Phase.Should().Be(JobPhase.Succeeded);
+    }
+
+    [Fact]
+    public async Task Concurrent_registration_allocates_distinct_epochs_and_one_active_session()
+    {
+        if (!Enabled) return;
+        var store = _store!;
+        var sessions = await Task.WhenAll(Enumerable.Range(0, 8).Select(i =>
+            RegisterAsync(store, "same-worker", $"session-{i}").AsTask()));
+
+        sessions.Select(s => s.Epoch).Distinct().Should().HaveCount(8);
+        await using var connection = await _dataSource!.OpenConnectionAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = @"SELECT COUNT(*) FROM Kj2_WorkerSessions
+            WHERE WorkerId = 'same-worker' AND State IN (0, 1);";
+        Convert.ToInt32(await command.ExecuteScalarAsync()).Should().Be(1);
+    }
+
+    [Fact]
     public async Task Event_inbox_is_durable_per_capability()
     {
         if (!Enabled) return;

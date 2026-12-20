@@ -14,6 +14,12 @@ public sealed partial class PostgreSqlJobRuntimeStore
         await using var connection = await _businessDataSource.OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
 
+        // Serialize the registration identity even when no session row exists.
+        // The two-key advisory namespace deliberately differs from claim-key locks.
+        await connection.ExecuteAsync(new CommandDefinition(
+            "SELECT pg_advisory_xact_lock(hashtext('kubejob.worker.session'), hashtext(@WorkerId));",
+            new { request.WorkerId }, transaction, cancellationToken: cancellationToken));
+
         var existing = await connection.QuerySingleOrDefaultAsync<ExistingSessionRow>(new CommandDefinition(@"
             SELECT Epoch, State, StartedAt
             FROM Kj2_WorkerSessions

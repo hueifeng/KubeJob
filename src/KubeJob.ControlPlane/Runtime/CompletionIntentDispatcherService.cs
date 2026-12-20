@@ -62,17 +62,44 @@ public sealed class CompletionIntentDispatcherService : BackgroundService
                 stoppingToken);
             foreach (var request in pending)
             {
-                var response = await _finalizer.FinalizeAsync(
-                    request,
-                    _options.RetryPolicy,
-                    stoppingToken);
-                if (!response.Accepted)
+                try
                 {
-                    await _intents.RemoveAsync(request.AttemptId, stoppingToken);
-                    _logger.LogWarning(
-                        "Discarded stale or conflicting KubeJob completion intent for attempt {AttemptId}: {Reason}",
-                        request.AttemptId,
-                        response.RejectionReason);
+                    var response = await _finalizer.FinalizeAsync(
+                        request,
+                        _options.RetryPolicy,
+                        stoppingToken);
+                    if (!response.Accepted)
+                    {
+                        await _intents.RemoveAsync(request.AttemptId, stoppingToken);
+                        _logger.LogWarning(
+                            "Discarded stale or conflicting KubeJob completion intent for attempt {AttemptId}: {Reason}",
+                            request.AttemptId,
+                            response.RejectionReason);
+                    }
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception exception)
+                {
+                    _logger.LogError(exception,
+                        "Completion recovery failed for attempt {AttemptId}; retaining intent for retry",
+                        request.AttemptId);
+                    // Do not let one permanently invalid intent monopolize the
+                    // oldest batch. Keep its ownership and retry independently.
+                    try
+                    {
+                        await _intents.DeferAsync(request.AttemptId, TimeSpan.FromSeconds(30), stoppingToken);
+                    }
+                    catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception deferException)
+                    {
+                        _logger.LogError(deferException, "Unable to defer completion intent {AttemptId}", request.AttemptId);
+                    }
                 }
             }
         }

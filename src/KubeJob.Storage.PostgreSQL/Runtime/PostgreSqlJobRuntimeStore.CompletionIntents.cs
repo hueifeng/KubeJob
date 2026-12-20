@@ -13,11 +13,38 @@ public sealed partial class PostgreSqlJobRuntimeStore : ICompletionIntentFinaliz
         CompleteAttemptRequest request,
         CancellationToken cancellationToken)
     {
+        if (!Enum.IsDefined(request.Outcome))
+        {
+            return false;
+        }
+
         await using var databasePermit = await AcquireDatabaseOperationAsync(cancellationToken);
         await using var connection = await _businessDataSource.OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
 
-        // Lock the current attempt/run first. This serializes completion intent
+        var sessionActive = await connection.ExecuteScalarAsync<bool>(new CommandDefinition(@"
+            SELECT EXISTS (
+                SELECT 1
+                FROM Kj2_WorkerSessions
+                WHERE WorkerId = @WorkerId
+                  AND SessionId = @SessionId
+                  AND Epoch = @SessionEpoch
+                  AND State IN (@Ready, @Draining)
+                FOR UPDATE
+            );",
+            new
+            {
+                request.WorkerId,
+                request.SessionId,
+                request.SessionEpoch,
+                Ready = (int)WorkerSessionState.Ready,
+                Draining = (int)WorkerSessionState.Draining
+            },
+            transaction,
+            cancellationToken: cancellationToken));
+        // Acquire the session lock before attempt/run locks, as renewal does.
+        // Once reserved, the intent owns the attempt independently of the session.
+        // Lock the current attempt/run next. This serializes completion intent
         // persistence against lease/timeout recovery and concurrent duplicate
         // completion requests without relying on hosted-service ordering.
         var state = await connection.QuerySingleOrDefaultAsync<CompletionReservationRow>(new CommandDefinition(@"
@@ -72,26 +99,6 @@ public sealed partial class PostgreSqlJobRuntimeStore : ICompletionIntentFinaliz
             return sameIntent;
         }
 
-        var sessionActive = await connection.ExecuteScalarAsync<bool>(new CommandDefinition(@"
-            SELECT EXISTS (
-                SELECT 1
-                FROM Kj2_WorkerSessions
-                WHERE WorkerId = @WorkerId
-                  AND SessionId = @SessionId
-                  AND Epoch = @SessionEpoch
-                  AND State IN (@Ready, @Draining)
-                FOR UPDATE
-            );",
-            new
-            {
-                request.WorkerId,
-                request.SessionId,
-                request.SessionEpoch,
-                Ready = (int)WorkerSessionState.Ready,
-                Draining = (int)WorkerSessionState.Draining
-            },
-            transaction,
-            cancellationToken: cancellationToken));
         var now = await connection.ExecuteScalarAsync<DateTimeOffset>(new CommandDefinition(
             "SELECT clock_timestamp();",
             transaction: transaction,
@@ -192,7 +199,8 @@ public sealed partial class PostgreSqlJobRuntimeStore : ICompletionIntentFinaliz
                    FailureMessage,
                    CreatedAt
             FROM Kj2_CompletionIntents
-            ORDER BY CreatedAt
+            WHERE NextRetryAt <= clock_timestamp()
+            ORDER BY NextRetryAt, CreatedAt
             LIMIT @BatchSize;",
             new { BatchSize = batchSize },
             cancellationToken: cancellationToken))).Select(ToRequest).ToArray();
@@ -206,6 +214,15 @@ public sealed partial class PostgreSqlJobRuntimeStore : ICompletionIntentFinaliz
         await using var databasePermit = await AcquireDatabaseOperationAsync(cancellationToken);
         await using var connection = await _businessDataSource.OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+
+        await connection.ExecuteAsync(new CommandDefinition(@"
+            SELECT attempt.Id
+            FROM Kj2_JobAttempts attempt
+            JOIN Kj2_JobRuns run ON run.Id = attempt.RunId
+            WHERE attempt.Id = @AttemptId AND run.Id = @RunId
+            FOR UPDATE OF attempt, run;",
+            new { request.AttemptId, request.RunId }, transaction,
+            cancellationToken: cancellationToken));
 
         var state = await connection.QuerySingleOrDefaultAsync<PersistedCompletionStateRow>(new CommandDefinition(@"
             SELECT intent.AttemptId,
@@ -411,6 +428,23 @@ public sealed partial class PostgreSqlJobRuntimeStore : ICompletionIntentFinaliz
         }
 
         return results;
+    }
+
+    public async ValueTask DeferAsync(
+        string attemptId,
+        TimeSpan delay,
+        CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(attemptId);
+        await using var databasePermit = await AcquireDatabaseOperationAsync(cancellationToken);
+        await using var connection = await _backgroundDataSource.OpenConnectionAsync(cancellationToken);
+        await connection.ExecuteAsync(new CommandDefinition(@"
+            UPDATE Kj2_CompletionIntents
+            SET NextRetryAt = clock_timestamp() + @Delay,
+                RecoveryFailures = RecoveryFailures + 1
+            WHERE AttemptId = @AttemptId;",
+            new { AttemptId = attemptId, Delay = delay },
+            cancellationToken: cancellationToken));
     }
 
     public async ValueTask RemoveAsync(string attemptId, CancellationToken cancellationToken)

@@ -105,7 +105,31 @@ public sealed class KafkaBrokerNativeOptions
     }
 
     public string GetJobTopic(string logicalQueue)
-        => ValidateName($"{JobTopicPrefix}.{LogicalQueueName.Normalize(logicalQueue, nameof(logicalQueue))}", "job topic");
+    {
+        var queue = LogicalQueueName.Normalize(logicalQueue, nameof(logicalQueue));
+        if (queue.EndsWith(".retry", StringComparison.Ordinal) || queue.EndsWith(".dlq", StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException("Kafka job queue names cannot end in the reserved .retry or .dlq suffix.");
+        }
+
+        var topic = ValidateName($"{JobTopicPrefix}.{queue}", "job topic");
+        var jobTopics = new[] { topic, $"{topic}.retry", $"{topic}.dlq" };
+        var eventTopics = new[] { EventTopic }
+            .Concat(new[] { "log", "data", "notify" }
+                .SelectMany(capability => new[] { GetEventRetryTopic(capability), GetEventDeadLetterTopic(capability) }));
+        if (jobTopics.Intersect(eventTopics, StringComparer.Ordinal).Any())
+        {
+            throw new InvalidOperationException($"Kafka job queue '{queue}' collides with the event runtime topics.");
+        }
+
+        // Validate the full family, not only the main topic.
+        foreach (var name in jobTopics)
+        {
+            ValidateName(name, "job topic");
+        }
+
+        return topic;
+    }
 
     public string GetJobRetryTopic(string logicalQueue) => $"{GetJobTopic(logicalQueue)}.retry";
 
@@ -115,10 +139,10 @@ public sealed class KafkaBrokerNativeOptions
         => $"{ConsumerGroupPrefix}.{Environment}.{GetCapability(capability)}";
 
     public string GetEventRetryTopic(string capability)
-        => $"{EventTopic}.{GetCapability(capability)}.retry";
+        => ValidateName($"{EventTopic}.{GetCapability(capability)}.retry", "event retry topic");
 
     public string GetEventDeadLetterTopic(string capability)
-        => $"{EventTopic}.{GetCapability(capability)}.dlq";
+        => ValidateName($"{EventTopic}.{GetCapability(capability)}.dlq", "event dead-letter topic");
 
     public string GetJobConsumerGroup() => $"{ConsumerGroupPrefix}.{Environment}.jobs";
 

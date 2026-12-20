@@ -136,6 +136,14 @@ public interface ICompletionIntentStore
         int batchSize,
         CancellationToken cancellationToken);
 
+    /// <summary>
+    /// Defers recovery of a failed intent without dropping its durable ownership.
+    /// Custom stores should implement this to prevent poison records from
+    /// monopolizing the oldest pending batch.
+    /// </summary>
+    ValueTask DeferAsync(string attemptId, TimeSpan delay, CancellationToken cancellationToken)
+        => ValueTask.CompletedTask;
+
     ValueTask RemoveAsync(string attemptId, CancellationToken cancellationToken);
 }
 

@@ -8,11 +8,19 @@ public sealed partial class InMemoryJobRuntimeStore : ICompletionIntentFinalizer
     private readonly Dictionary<string, DateTimeOffset> _completionIntentCreatedAt =
         new(StringComparer.Ordinal);
 
+    private readonly Dictionary<string, DateTimeOffset> _completionIntentRetryAt =
+        new(StringComparer.Ordinal);
+
     public ValueTask<bool> PersistAsync(
         CompleteAttemptRequest request,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (!Enum.IsDefined(request.Outcome))
+        {
+            return ValueTask.FromResult(false);
+        }
+
         lock (_gate)
         {
             // AttemptId is the idempotency key. Once an intent exists it is
@@ -68,7 +76,11 @@ public sealed partial class InMemoryJobRuntimeStore : ICompletionIntentFinalizer
             // detection so recovery can also clean up intents whose backing Run
             // was changed by an operator or older runtime version.
             return ValueTask.FromResult<IReadOnlyList<CompleteAttemptRequest>>(
-                _completionIntents.Values.Take(batchSize).ToArray());
+                _completionIntents.Values
+                    .Where(intent => _completionIntentRetryAt.GetValueOrDefault(intent.AttemptId) <= DateTimeOffset.UtcNow)
+                    .OrderBy(intent => _completionIntentRetryAt.GetValueOrDefault(intent.AttemptId))
+                    .ThenBy(intent => _completionIntentCreatedAt.GetValueOrDefault(intent.AttemptId))
+                    .Take(batchSize).ToArray());
         }
     }
 
@@ -199,6 +211,21 @@ public sealed partial class InMemoryJobRuntimeStore : ICompletionIntentFinalizer
     {
         _completionIntents.Remove(request.AttemptId);
         _completionIntentCreatedAt.Remove(request.AttemptId);
+        _completionIntentRetryAt.Remove(request.AttemptId);
+    }
+
+    public ValueTask DeferAsync(string attemptId, TimeSpan delay, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            if (_completionIntents.ContainsKey(attemptId))
+            {
+                _completionIntentRetryAt[attemptId] = DateTimeOffset.UtcNow.Add(delay);
+            }
+        }
+
+        return ValueTask.CompletedTask;
     }
 
     public ValueTask RemoveAsync(string attemptId, CancellationToken cancellationToken)
@@ -209,6 +236,7 @@ public sealed partial class InMemoryJobRuntimeStore : ICompletionIntentFinalizer
         {
             _completionIntents.Remove(attemptId);
             _completionIntentCreatedAt.Remove(attemptId);
+            _completionIntentRetryAt.Remove(attemptId);
         }
 
         return ValueTask.CompletedTask;

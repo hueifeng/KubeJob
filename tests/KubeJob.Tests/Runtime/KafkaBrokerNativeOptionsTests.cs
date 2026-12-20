@@ -41,6 +41,22 @@ public sealed class KafkaBrokerNativeOptionsTests
     }
 
     [Theory]
+    [InlineData("orders.retry")]
+    [InlineData("orders.dlq")]
+    public void Job_queue_cannot_overlap_reserved_retry_or_dead_letter_topics(string queue)
+    {
+        var options = new KafkaBrokerNativeOptions();
+        options.Invoking(x => x.GetJobTopic(queue)).Should().Throw<InvalidOperationException>();
+    }
+
+    [Fact]
+    public void Job_topic_family_cannot_overlap_event_topics()
+    {
+        var options = new KafkaBrokerNativeOptions { EventTopic = "kubejob.jobs.orders.retry" };
+        options.Invoking(x => x.GetJobTopic("orders")).Should().Throw<InvalidOperationException>();
+    }
+
+    [Theory]
     [InlineData(1, 5)]
     [InlineData(9, 30)]
     [InlineData(31, 300)]

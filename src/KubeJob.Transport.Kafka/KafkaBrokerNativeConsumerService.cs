@@ -92,9 +92,9 @@ public sealed class KafkaBrokerNativeConsumerService : BackgroundService
     private async Task ProcessAsync(ConsumeResult<string, byte[]> record, CancellationToken stoppingToken)
     {
         await WaitForRetryDueAsync(record.Message.Headers, stoppingToken);
-        var isRetry = record.Topic.EndsWith(".retry", StringComparison.Ordinal);
         var queue = _worker.Queues.SingleOrDefault(candidate =>
-            string.Equals(record.Topic, isRetry ? _options.GetJobRetryTopic(candidate) : _options.GetJobTopic(candidate), StringComparison.Ordinal));
+            string.Equals(record.Topic, _options.GetJobTopic(candidate), StringComparison.Ordinal)
+            || string.Equals(record.Topic, _options.GetJobRetryTopic(candidate), StringComparison.Ordinal));
         if (queue is null)
         {
             await PublishAsync(record, _options.GetJobDeadLetterTopic(_worker.Queues[0]), stoppingToken);

@@ -6,7 +6,7 @@ namespace KubeJob.Storage.PostgreSQL.Data;
 
 public sealed class DbInitializer : IStorageInitializer
 {
-    public const int CurrentSchemaVersion = 15;
+    public const int CurrentSchemaVersion = 16;
 
     private readonly string _connectionString;
 
@@ -172,8 +172,13 @@ public sealed class DbInitializer : IStorageInitializer
                 Outcome INTEGER NOT NULL,
                 FailureCode VARCHAR(200),
                 FailureMessage TEXT,
-                CreatedAt TIMESTAMPTZ NOT NULL
+                CreatedAt TIMESTAMPTZ NOT NULL,
+                NextRetryAt TIMESTAMPTZ NOT NULL DEFAULT '-infinity',
+                RecoveryFailures INTEGER NOT NULL DEFAULT 0
             );
+
+            CREATE INDEX IF NOT EXISTS IX_Kj2_CompletionIntents_Retry
+                ON Kj2_CompletionIntents (NextRetryAt, CreatedAt);
 
             CREATE INDEX IF NOT EXISTS IX_Kj2_CompletionIntents_Created
                 ON Kj2_CompletionIntents (CreatedAt);
@@ -199,6 +204,9 @@ public sealed class DbInitializer : IStorageInitializer
                 CONSTRAINT CK_Kj2_WorkerSessions_Capacity CHECK (MaxConcurrency >= 1),
                 CONSTRAINT CK_Kj2_WorkerSessions_Slots CHECK (AvailableSlots >= 0 AND AvailableSlots <= MaxConcurrency)
             );
+
+            CREATE UNIQUE INDEX IF NOT EXISTS UQ_Kj2_WorkerSessions_Active
+                ON Kj2_WorkerSessions (WorkerId) WHERE State IN (0, 1);
 
             CREATE INDEX IF NOT EXISTS IX_Kj2_WorkerSessions_Heartbeat
                 ON Kj2_WorkerSessions (LastHeartbeatAt)
@@ -496,6 +504,53 @@ public sealed class DbInitializer : IStorageInitializer
                 connection.Execute(
                     "INSERT INTO Kj2_SchemaMigrations (Version, AppliedAt) VALUES (15, CURRENT_TIMESTAMP);");
             }
+            if (appliedVersion < 16)
+            {
+                // Older v13 writers stored an intent without reserving the
+                // attempt. Preserve only identities that still own the run.
+                // Stop older control planes before applying this migration.
+                using var transaction = connection.BeginTransaction();
+                connection.Execute(@"
+                    ALTER TABLE Kj2_CompletionIntents
+                        ADD COLUMN IF NOT EXISTS NextRetryAt TIMESTAMPTZ NOT NULL DEFAULT '-infinity',
+                        ADD COLUMN IF NOT EXISTS RecoveryFailures INTEGER NOT NULL DEFAULT 0;
+                    CREATE INDEX IF NOT EXISTS IX_Kj2_CompletionIntents_Retry
+                        ON Kj2_CompletionIntents (NextRetryAt, CreatedAt);
+                    UPDATE Kj2_WorkerSessions older
+                    SET State = 3, AvailableSlots = 0
+                    WHERE older.State IN (0, 1)
+                      AND EXISTS (
+                          SELECT 1 FROM Kj2_WorkerSessions newer
+                          WHERE newer.WorkerId = older.WorkerId
+                            AND newer.State IN (0, 1)
+                            AND newer.Epoch > older.Epoch);
+                    CREATE UNIQUE INDEX IF NOT EXISTS UQ_Kj2_WorkerSessions_Active
+                        ON Kj2_WorkerSessions (WorkerId) WHERE State IN (0, 1);
+                    UPDATE Kj2_JobAttempts attempt
+                    SET Phase = 8
+                    FROM Kj2_CompletionIntents intent
+                    JOIN Kj2_JobRuns run ON run.Id = intent.RunId
+                    WHERE attempt.Id = intent.AttemptId
+                      AND attempt.RunId = intent.RunId
+                      AND attempt.WorkerId = intent.WorkerId
+                      AND attempt.SessionId = intent.SessionId
+                      AND attempt.SessionEpoch = intent.SessionEpoch
+                      AND attempt.AttemptNumber = intent.AttemptNumber
+                      AND attempt.LeaseToken = intent.LeaseToken
+                      AND attempt.FenceVersion = intent.FenceVersion
+                      AND attempt.Phase = 0
+                      AND intent.CreatedAt < attempt.LeaseExpiresAt
+                      AND intent.Outcome BETWEEN 0 AND 4
+                      AND run.Phase = 1
+                      AND run.CurrentAttemptId = intent.AttemptId
+                      AND run.FenceVersion = intent.FenceVersion;",
+                    transaction: transaction);
+                connection.Execute(
+                    "INSERT INTO Kj2_SchemaMigrations (Version, AppliedAt) VALUES (16, CURRENT_TIMESTAMP);",
+                    transaction: transaction);
+                transaction.Commit();
+            }
+
             if (appliedVersion > CurrentSchemaVersion)
             {
                 throw new InvalidOperationException(
@@ -528,6 +583,8 @@ public sealed class DbInitializer : IStorageInitializer
                 ('Kj2_JobAttempts', 'FenceVersion'),
                 ('Kj2_CompletionIntents', 'AttemptId'),
                 ('Kj2_CompletionIntents', 'FenceVersion'),
+                ('Kj2_CompletionIntents', 'NextRetryAt'),
+                ('Kj2_CompletionIntents', 'RecoveryFailures'),
                 ('Kj2_WorkerSessions', 'Epoch'),
                 ('Kj2_WorkerSessions', 'AvailableSlots'),
                 ('Kj2_WorkerSessions', 'ExecutionLane'),

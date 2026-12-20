@@ -81,6 +81,16 @@ public sealed record RetryPolicy(
 
     public void Validate()
     {
+        if (!Enum.IsDefined(Strategy))
+        {
+            throw new InvalidOperationException("RetryPolicy.Strategy is invalid.");
+        }
+
+        if (!double.IsFinite(Multiplier) || !double.IsFinite(JitterRatio))
+        {
+            throw new InvalidOperationException("RetryPolicy numeric options must be finite.");
+        }
+
         if (BaseDelay <= TimeSpan.Zero)
         {
             throw new InvalidOperationException("RetryPolicy.BaseDelay must be positive.");
